@@ -154,6 +154,15 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+        server = base_config.server
+        if not server.api_keys and server.allow_anonymous:
+            logger.warning("No API keys and SEGMENTOR_SERVER_ALLOW_ANONYMOUS is on: anyone who can connect may use this service")
+        elif not server.api_keys:
+            logger.error("No API keys configured: segmentation requests are answered 503. "
+                         "Set SEGMENTOR_SERVER_API_KEYS (or SEGMENTOR_SERVER_ALLOW_ANONYMOUS=true on a closed network)")
+        if server.allow_image_urls:
+            logger.warning("Image URLs are fetched by this service (public addresses only%s)",
+                           "; also: " + ", ".join(server.image_url_allowed_hosts) if server.image_url_allowed_hosts else "")
         if models is not None:
             loaded = {name: _serve(name, seg, base_config.server) for name, seg in models.items()}
             primary = next(iter(loaded), None)

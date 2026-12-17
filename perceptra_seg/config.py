@@ -83,6 +83,14 @@ class ServerConfig(BaseModel):
     workers: int = 1
     cors_origins: list[str] = ["*"]
     api_keys: list[str] = Field(default_factory=list)
+    # With no API keys the service answers 503 to every segmentation request,
+    # unless the operator says in so many words that anyone may use it.
+    allow_anonymous: bool = False
+    # An image given as a URL is fetched by the service itself. Off unless the
+    # operator turns it on; then only from public addresses (utils/safe_fetch.py),
+    # plus the internal hosts named here ("minio:9000").
+    allow_image_urls: bool = False
+    image_url_allowed_hosts: list[str] = Field(default_factory=list)
     max_image_size_mb: int = 20
     max_image_dimension: int = 8000
     request_timeout: float = 30  # seconds a request may wait for its model before a 503

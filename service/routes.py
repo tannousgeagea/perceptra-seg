@@ -13,6 +13,7 @@ from PIL import Image
 from pydantic import BaseModel, Field
 from starlette.concurrency import run_in_threadpool
 
+from perceptra_seg.utils.safe_fetch import FetchError, FetchRefused, fetch
 from service.gate import QUEUE_DEPTH, REJECTED, OverloadedError
 
 logger = logging.getLogger(__name__)
@@ -142,10 +143,15 @@ class SegmentationResponse(BaseModel):
 
 # Dependency functions
 async def verify_api_key(request: Request) -> None:
-    """Verify the bearer token if API keys are configured."""
+    """Verify the bearer token. No keys configured: refused, unless anonymous use was switched on."""
     config = request.app.state.config
     if not config.server.api_keys:
-        return  # No auth required
+        if config.server.allow_anonymous:
+            return
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="No API keys are configured for this service (SEGMENTOR_SERVER_API_KEYS).",
+        )
 
     auth_header = request.headers.get("Authorization", "")
     if not auth_header.startswith("Bearer "):
@@ -184,20 +190,46 @@ async def get_model(
     return entry
 
 
-def decode_image(image_str: str, request: Request) -> bytes | str:
-    """Decode a base64 image (enforcing size limits) or pass a URL through."""
-    if image_str.startswith(("http://", "https://")):
-        return image_str  # fetched by load_image
+async def decode_image(image_str: str, request: Request) -> bytes:
+    """Off the event loop: decoding is CPU work and a URL fetch waits on the network."""
+    return await run_in_threadpool(_decode_image, image_str, request)
 
+
+def _decode_image(image_str: str, request: Request) -> bytes:
+    """
+    The image's bytes: decoded from base64, or fetched from a URL when the
+    operator allows that. Always bytes: what a caller sends is never handed
+    on as an address or a file path for something else to open.
+    """
     server = request.app.state.config.server
-    if "base64," in image_str:
-        image_str = image_str.split("base64,", 1)[1]
-    if len(image_str) * 3 / 4 > server.max_image_size_mb * 1024 * 1024:
-        raise HTTPException(status_code=413, detail=f"Image exceeds {server.max_image_size_mb} MB")
-    try:
-        data = base64.b64decode(image_str, validate=True)
-    except (binascii.Error, ValueError) as e:
-        raise HTTPException(status_code=400, detail=f"Invalid base64 image: {e}")
+    max_bytes = server.max_image_size_mb * 1024 * 1024
+    if image_str.lstrip().lower().startswith(("http://", "https://")):
+        if not server.allow_image_urls:
+            raise HTTPException(
+                status_code=400,
+                detail="Image URLs are not accepted by this service. Send the image base64-encoded.",
+            )
+        try:
+            data = fetch(
+                image_str.strip(),
+                max_bytes=max_bytes,
+                timeout=min(server.request_timeout, 15),
+                allowed_hosts=server.image_url_allowed_hosts,
+            )
+        except FetchRefused as e:
+            logger.warning("image_url_refused reason=%s", e)
+            raise HTTPException(status_code=400, detail=f"Image URL refused: {e}")
+        except FetchError as e:
+            raise HTTPException(status_code=400, detail=f"Image URL could not be fetched: {e}")
+    else:
+        if "base64," in image_str:
+            image_str = image_str.split("base64,", 1)[1]
+        if len(image_str) * 3 / 4 > max_bytes:
+            raise HTTPException(status_code=413, detail=f"Image exceeds {server.max_image_size_mb} MB")
+        try:
+            data = base64.b64decode(image_str, validate=True)
+        except (binascii.Error, ValueError) as e:
+            raise HTTPException(status_code=400, detail=f"Invalid base64 image: {e}")
 
     try:
         width, height = Image.open(io.BytesIO(data)).size  # header only, no full decode
@@ -261,7 +293,7 @@ async def segment_box(
     """Segment object from bounding box."""
     result = await model.run(
         "segment_from_box",
-        image=decode_image(body.image, request),
+        image=await decode_image(body.image, request),
         box=tuple(body.box),
         output_formats=body.output_formats,
     )
@@ -278,7 +310,7 @@ async def segment_points(
     """Segment object from point prompts."""
     result = await model.run(
         "segment_from_points",
-        image=decode_image(body.image, request),
+        image=await decode_image(body.image, request),
         points=[(p.x, p.y, p.label) for p in body.points],
         output_formats=body.output_formats,
     )
@@ -293,7 +325,7 @@ async def segment_text(
     model: LoadedModel = Depends(get_model),
 ) -> list[dict[str, Any]]:
     """Segment all objects matching a text prompt, optionally refined by an exemplar box (SAM3 only)."""
-    image = decode_image(body.image, request)
+    image = await decode_image(body.image, request)
     if body.box is not None:
         results = await model.run(
             "segment_from_text_and_box",
@@ -319,7 +351,7 @@ async def segment_text_batch(
     """Segment several concepts in one image with a shared encoding (SAM3 only)."""
     results = await model.run(
         "segment_from_text_batch",
-        image=decode_image(body.image, request),
+        image=await decode_image(body.image, request),
         text_prompts=body.texts,
         min_score=body.min_score,
         output_formats=body.output_formats,
@@ -337,7 +369,7 @@ async def segment_exemplar(
     """Find all objects visually similar to the exemplar box (SAM3 only)."""
     results = await model.run(
         "segment_from_exemplar_box",
-        image=decode_image(body.image, request),
+        image=await decode_image(body.image, request),
         box=tuple(body.exemplar_box),
         output_formats=body.output_formats,
     )
@@ -354,7 +386,7 @@ async def segment_auto(
     """Auto-segment entire image with no prompts (SAM v1/v2 only)."""
     results = await model.run(
         "segment_auto",
-        image=decode_image(body.image, request),
+        image=await decode_image(body.image, request),
         points_per_side=body.points_per_side,
         pred_iou_thresh=body.pred_iou_thresh,
         stability_score_thresh=body.stability_score_thresh,
@@ -373,7 +405,7 @@ async def segment(
     """General segmentation endpoint supporting boxes and/or points."""
     results = await model.run(
         "segment",
-        image=decode_image(body.image, request),
+        image=await decode_image(body.image, request),
         boxes=[tuple(box) for box in body.boxes] if body.boxes else None,
         points=[(p.x, p.y, p.label) for p in body.points] if body.points else None,
         strategy=body.strategy,

@@ -113,7 +113,7 @@ client.segment_text("truck.jpg", "wheel", model="sam_v3")
 client.segment_points(image_array, [(250, 200, 1)], model="sam_v2")
 ```
 
-Or with plain HTTP (`image` is base64 or an `http(s)://` URL; `?model=` selects a loaded model):
+Or with plain HTTP (`image` is base64; an `http(s)://` URL only when the operator has switched URL fetching on; `?model=` selects a loaded model):
 
 ```bash
 curl -X POST "http://localhost:8080/v1/segment/text?model=sam_v3" \
@@ -140,7 +140,9 @@ curl http://localhost:29086/v1/healthz
 - **Weights** are not baked into the image. They download on first start into the `models` volume and
   persist across restarts and rebuilds. To warm the cache before a deploy:
   `docker compose run --rm perceptra-seg python scripts/download_sam3.py`.
-- **Auth**: set `SEG_API_KEYS=key1,key2`; clients send `Authorization: Bearer <key>`. `/v1/healthz` and `/metrics` stay public.
+- **Auth**: set `SEG_API_KEYS=key1,key2`; clients send `Authorization: Bearer <key>`. `/v1/healthz` and `/metrics` stay public. Keys are required: with none, segmentation requests are answered `503`. On a network nobody else can reach, `SEG_ALLOW_ANONYMOUS=true` (`SEGMENTOR_SERVER_ALLOW_ANONYMOUS`) serves without keys.
+- **Image URLs**: the service does not fetch URLs unless `SEG_ALLOW_IMAGE_URLS=true` (`SEGMENTOR_SERVER_ALLOW_IMAGE_URLS`); send images base64-encoded. When on, only public addresses are fetched from, the connection goes to the address that was checked, redirects are not followed and the size limit applies (`perceptra_seg/utils/safe_fetch.py`). An internal image store is named by the operator: `SEGMENTOR_SERVER_IMAGE_URL_ALLOWED_HOSTS=minio:9000`.
+- **Port**: published on `127.0.0.1` by default (`SEG_BIND=0.0.0.0` to serve other machines).
 - **Models**: `SEG_MODELS=sam_v3,sam_v2` loads both; the first is the default.
 - **Concurrency**: each model runs one inference at a time (models keep per-image state); different models
   run concurrently. Image decoding/fetching, validation and post-processing (RLE, polygons, PNG) run outside
@@ -189,7 +191,7 @@ runtime:
 server:
   host: "0.0.0.0"
   port: 8080
-  api_keys: []  # Add keys for authentication
+  api_keys: []  # Required: with none, requests are refused unless allow_anonymous: true
 ```
 
 Environment overrides:
