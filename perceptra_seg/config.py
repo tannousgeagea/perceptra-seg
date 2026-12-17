@@ -24,6 +24,10 @@ class RuntimeConfig(BaseModel):
     precision: Literal["fp16", "bf16", "fp32"] = "fp32"
     batch_size: int = 1
     enable_batch_inference: bool = True
+    # torch.compile the image encoder (one-time warm-up at load, ~10-30 s). Applies where it was
+    # measured to help without changing masks: sam_v3 (~1.14x) and sam_v1 in fp32 (~1.3x);
+    # ignored for sam_v2 (slower) and for sam_v1 in fp16/bf16 (masks drift).
+    compile: bool = False
     deterministic: bool = True
     seed: int = 42
 
@@ -81,7 +85,8 @@ class ServerConfig(BaseModel):
     api_keys: list[str] = Field(default_factory=list)
     max_image_size_mb: int = 20
     max_image_dimension: int = 8000
-    request_timeout: int = 30
+    request_timeout: float = 30  # seconds a request may wait for its model before a 503
+    max_queue_per_model: int = 16  # admitted requests per model (running + waiting); beyond -> 429
 
 
 class LoggingConfig(BaseModel):

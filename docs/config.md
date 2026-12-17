@@ -64,6 +64,14 @@ runtime:
 - **Default**: `1`
 - **Description**: Batch size for processing multiple prompts
 
+### `runtime.compile`
+- **Type**: `boolean`
+- **Default**: `false` (the Docker Compose deployment sets it to `true`)
+- **Description**: `torch.compile` the image encoder, with a one-time warm-up at load (~10-30 s).
+  Applies to `sam_v3` (~1.14x encoder) and to `sam_v1` in fp32 (~1.3x). Ignored, with a log line, for
+  `sam_v2` (slower than eager under fp16) and for `sam_v1` in fp16/bf16 (masks drift from eager).
+  Env: `SEGMENTOR_RUNTIME_COMPILE`
+
 ### `runtime.deterministic`
 - **Type**: `boolean`
 - **Default**: `true`
@@ -210,6 +218,7 @@ server:
   max_image_size_mb: 20
   max_image_dimension: 8000
   request_timeout: 30
+  max_queue_per_model: 16
 ```
 
 ### `server.host`
@@ -248,9 +257,16 @@ server:
 - **Description**: Maximum image dimension in pixels
 
 ### `server.request_timeout`
-- **Type**: `integer`
+- **Type**: `float`
 - **Default**: `30`
-- **Description**: Request timeout in seconds
+- **Description**: Seconds a request may wait for its model (another request is using it) before the
+  service answers 503 with `Retry-After`
+
+### `server.max_queue_per_model`
+- **Type**: `integer`
+- **Default**: `16`
+- **Description**: Requests admitted per model (running + waiting). Further requests get 429 with
+  `Retry-After` immediately instead of queueing without bound
 
 ## Logging Configuration
 
