@@ -43,7 +43,10 @@ server:
   port: 8080
   workers: 1
   cors_origins: ["*"]
-  api_keys: []  # Empty = no auth
+  api_keys: []  # Required. Empty = requests are refused (503), unless allow_anonymous
+  allow_anonymous: false  # true only on a network nobody else can reach
+  allow_image_urls: false  # true = the service fetches images given as URLs (public addresses only)
+  image_url_allowed_hosts: []  # internal image stores the operator names, e.g. ["minio:9000"]
   max_image_size_mb: 20
   max_image_dimension: 8000
   request_timeout: 30  # max seconds waiting for the model -> 503

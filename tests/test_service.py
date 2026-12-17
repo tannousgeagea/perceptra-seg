@@ -25,7 +25,9 @@ def _b64_png(width: int = 100, height: int = 100) -> str:
 
 @pytest.fixture
 def config() -> SegmentorConfig:
-    return SegmentorConfig()
+    cfg = SegmentorConfig()
+    cfg.server.allow_anonymous = True  # these tests are about segmentation; TestAuth is about keys
+    return cfg
 
 
 @pytest.fixture

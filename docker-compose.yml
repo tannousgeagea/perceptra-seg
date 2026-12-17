@@ -23,10 +23,16 @@ services:
       SEGMENTOR_RUNTIME_PRECISION: ${SEG_PRECISION:-fp16}
       # torch.compile the encoder where it helps (sam_v3, sam_v1 in fp32); adds ~10-30 s to startup.
       SEGMENTOR_RUNTIME_COMPILE: ${SEG_COMPILE:-true}
+      # Required: without keys every segmentation request is answered 503
+      # (or set SEG_ALLOW_ANONYMOUS=true on a network nobody else can reach).
       SEGMENTOR_SERVER_API_KEYS: ${SEG_API_KEYS:-}
+      SEGMENTOR_SERVER_ALLOW_ANONYMOUS: ${SEG_ALLOW_ANONYMOUS:-false}
+      # Images given as URLs are fetched by the service: off unless asked for.
+      SEGMENTOR_SERVER_ALLOW_IMAGE_URLS: ${SEG_ALLOW_IMAGE_URLS:-false}
       HF_TOKEN: ${HF_TOKEN:-}
     ports:
-      - "${SEG_PORT:-29086}:8080"
+      # This machine only by default; SEG_BIND=0.0.0.0 to serve other machines.
+      - "${SEG_BIND:-127.0.0.1}:${SEG_PORT:-29086}:8080"
     volumes:
       # Model weights (HF cache + SAM v1/v2 checkpoints) survive restarts and rebuilds.
       - models:/models
