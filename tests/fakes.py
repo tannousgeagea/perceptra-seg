@@ -100,6 +100,5 @@ def make_segmentor(model: str = "sam_v3", backend=None) -> Segmentor:
     config.postprocess.morphological_closing = False
     seg = Segmentor.__new__(Segmentor)
     seg.config = config
-    seg.cache = None
     seg.backend = backend or (FakeConceptBackend() if model == "sam_v3" else FakeGeometricBackend())
     return seg

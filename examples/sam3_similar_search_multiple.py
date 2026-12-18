@@ -1,9 +1,10 @@
 
-from perceptra_seg import Segmentor, SegmentationResult, SegmentorConfig
-from perceptra_seg.utils.visualization import visualize_results
-from PIL import Image
 from pathlib import Path
-import numpy as np
+
+from PIL import Image
+
+from perceptra_seg import SegmentationResult, Segmentor, SegmentorConfig
+from perceptra_seg.utils.visualization import visualize_results
 
 
 def segment_from_multiple_exemplars(
@@ -13,16 +14,16 @@ def segment_from_multiple_exemplars(
     iou_threshold: float = 0.8,
 ) -> list[SegmentationResult]:
     """Search using multiple exemplars and deduplicate.
-    
+
     Args:
         seg: Segmentor instance
         image: Input image
         exemplar_boxes: List of reference boxes for different object types
         iou_threshold: Merge threshold for overlapping detections
-        
+
     Returns:
         Deduplicated results from all exemplars
-        
+
     Example:
         >>> # Search for two types of components
         >>> exemplar_boxes = [
@@ -32,23 +33,23 @@ def segment_from_multiple_exemplars(
         >>> results = segment_from_multiple_exemplars(seg, img, exemplar_boxes)
     """
     from perceptra_seg.utils.mask_utils import compute_iou
-    
+
     all_results = []
-    
+
     # Get results for each exemplar
     for idx, box in enumerate(exemplar_boxes):
         results = seg.segment_from_exemplar_box(
             image, box, output_formats=["numpy"]
         )
-        
+
         # Tag with exemplar ID
         for r in results:
             r.metadata["exemplar_id"] = idx
             all_results.append(r)
-    
+
     # Sort by score
     # all_results.sort(key=lambda r: r.score, reverse=True)
-    
+
     # Deduplicate overlaps
     kept = []
     for result in all_results:
@@ -59,10 +60,10 @@ def segment_from_multiple_exemplars(
                 if iou > iou_threshold:
                     should_keep = False
                     break
-        
+
         if should_keep:
             kept.append(result)
-    
+
     return kept
 
 

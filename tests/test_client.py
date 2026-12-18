@@ -10,7 +10,7 @@ import uvicorn
 
 from perceptra_seg.client import SegmentorAPIError, SegmentorClient
 from perceptra_seg.config import SegmentorConfig
-from service.main import create_app
+from perceptra_seg.server.main import create_app
 from tests.fakes import make_segmentor
 
 

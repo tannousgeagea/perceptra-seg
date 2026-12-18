@@ -1,6 +1,8 @@
 
 from pathlib import Path
-from PIL import Image, ImageDraw
+
+from PIL import Image
+
 from perceptra_seg import Segmentor, SegmentorConfig
 from perceptra_seg.utils.visualization import visualize_results
 
@@ -17,7 +19,7 @@ def main():
     config.runtime.backend = "torch"
     config.runtime.device = "cuda"
     config.outputs.min_area_ratio = 0.0001
-    
+
     # Initialize segmentor (SAM v3)
     print("\nInitializing Segmentor...")
     # seg = Segmentor(
@@ -31,7 +33,7 @@ def main():
     )
     # Separate results per concept
     results_dict = seg.segment_from_text_batch(
-        image, 
+        image,
         ["shoe", "girl", "boy"],
         min_score=0.5
     )

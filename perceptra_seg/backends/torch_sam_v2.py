@@ -25,8 +25,8 @@ class TorchSAMv2Backend:
     def load(self) -> None:
         """Load SAM v2 model."""
         try:
-            from sam2.build_sam import build_sam2             # type: ignore
-            from sam2.sam2_image_predictor import SAM2ImagePredictor       # type: ignore
+            from sam2.build_sam import build_sam2  # type: ignore
+            from sam2.sam2_image_predictor import SAM2ImagePredictor  # type: ignore
 
             device_str = self.config.runtime.device
             self.device = torch.device(device_str if torch.cuda.is_available() else "cpu")

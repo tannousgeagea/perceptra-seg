@@ -1,145 +1,71 @@
-"""Base backend protocol."""
+"""The surface every SAM backend implements.
 
-from typing import Protocol, runtime_checkable, List
+Masks are HxW uint8 (0/1), boxes are pixel (x1, y1, x2, y2), points are (x, y, label) with
+label 1 = positive, 0 = negative. A backend marks a capability it lacks by raising
+``NotImplementedError`` or by leaving the method out (``generate_all`` on SAM3,
+``infer_from_text_batch`` on SAM v1/v2); the Segmentor turns both into
+``UnsupportedOperationError``.
+"""
+
+from typing import Any, Protocol, runtime_checkable
 
 import numpy as np
 
 from perceptra_seg.config import SegmentorConfig
 
+Box = tuple[int, int, int, int]
+Point = tuple[int, int, int]
+
 
 @runtime_checkable
 class BaseSAMBackend(Protocol):
-    """Protocol for SAM backend implementations."""
-
-    def __init__(self, config: SegmentorConfig) -> None:
-        """Initialize backend with configuration."""
-        ...
+    def __init__(self, config: SegmentorConfig) -> None: ...
 
     def load(self) -> None:
-        """Load model weights and initialize."""
+        """Load the weights; raises ``ModelLoadError``."""
         ...
 
-    def infer_from_box(
-        self, image: np.ndarray, box: tuple[int, int, int, int]
-    ) -> tuple[np.ndarray, float]:
-        """Generate mask from bounding box.
+    def close(self) -> None: ...
 
-        Args:
-            image: RGB image as numpy array (HxWx3)
-            box: Bounding box (x1, y1, x2, y2)
+    # Geometric prompts: one object per prompt.
+    def infer_from_box(self, image: np.ndarray, box: Box) -> tuple[np.ndarray, float]: ...
 
-        Returns:
-            Tuple of (binary_mask, confidence_score)
-        """
-        ...
-
-    def infer_from_points(
-        self, image: np.ndarray, points: list[tuple[int, int, int]]
-    ) -> tuple[np.ndarray, float]:
-        """Generate mask from point prompts.
-
-        Args:
-            image: RGB image as numpy array (HxWx3)
-            points: List of (x, y, label) tuples
-
-        Returns:
-            Tuple of (binary_mask, confidence_score)
-        """
-        ...
-
-    def infer_from_text_batch(
-        self,
-        image: np.ndarray,
-        text_prompts: List[str],
-    ) -> tuple[dict[str, list[np.ndarray]], dict[str, list[float]]]:
-        """Efficient multi-text prompt inference with shared image encoding.
-        
-        Args:
-            image: RGB image
-            text_prompts: List of text queries ["fruit", "leaf", "pipe"]
-            
-        Returns:
-            Tuple of (masks_dict, scores_dict) where keys are text prompts
-            
-        Example:
-            >>> masks, scores = backend.infer_from_text_batch(img, ["apple", "leaf"])
-            >>> # masks = {"apple": [mask1, mask2], "leaf": [mask3]}
-        """
-        ...
+    def infer_from_points(self, image: np.ndarray, points: list[Point]) -> tuple[np.ndarray, float]: ...
 
     def infer_from_boxes_batch(
-        self, image: np.ndarray, boxes: list[tuple[int, int, int, int]]
-    ) -> tuple[list[np.ndarray], list[float]]:
-        """Generate masks from multiple bounding boxes efficiently.
-        
-        Args:
-            image: RGB image as numpy array (HxWx3)
-            boxes: List of bounding boxes [(x1, y1, x2, y2), ...]
-            
-        Returns:
-            Tuple of (list of binary_masks, list of confidence_scores)
-        """
-        ...
-    
+        self, image: np.ndarray, boxes: list[Box]
+    ) -> tuple[list[np.ndarray], list[float]]: ...
+
     def infer_from_points_batch(
-        self, image: np.ndarray, points_list: list[list[tuple[int, int, int]]]
-    ) -> tuple[list[np.ndarray], list[float]]:
-        """Generate masks from multiple point prompts efficiently.
-        
-        Args:
-            image: RGB image as numpy array (HxWx3)
-            points_list: List of point prompt lists
-            
-        Returns:
-            Tuple of (list of binary_masks, list of confidence_scores)
-        """
-        ...
+        self, image: np.ndarray, points_list: list[list[Point]]
+    ) -> tuple[list[np.ndarray], list[float]]: ...
 
-# --- Semantic Prompts (New in SAM 3) ---
+    # Concept prompts (SAM3): every matching instance in the image.
+    def infer_from_text(self, image: np.ndarray, text: str) -> tuple[list[np.ndarray], list[float]]: ...
 
-    def infer_from_text(
-        self, image: np.ndarray, text: str
-    ) -> tuple[list[np.ndarray], list[float]]:
-        """
-        Generate masks from a text prompt (Concept Segmentation).
-        
-        Args:
-            image: RGB image (HxWx3)
-            text: Natural language description (e.g., "person", "red car")
-
-        Returns:
-            Tuple of (list of binary_masks, list of confidence_scores). 
-            Returns multiple masks as text prompts imply detection of all instances.
-        """
+    def infer_from_text_batch(
+        self, image: np.ndarray, text_prompts: list[str]
+    ) -> tuple[dict[str, list[np.ndarray]], dict[str, list[float]]]:
+        """Several text prompts against one shared image encoding, keyed by prompt."""
         ...
 
     def infer_from_exemplar_box(
-        self, image: np.ndarray, box: tuple[int, int, int, int]
+        self, image: np.ndarray, box: Box
     ) -> tuple[list[np.ndarray], list[float]]:
-        """
-        Generate masks by visually searching for an exemplar object.
-
-        Args:
-            image: RGB image to search in (HxWx3)
-            exemplar: RGB crop of the reference object (HxWx3)
-
-        Returns:
-            Tuple of (list of binary_masks, list of confidence_scores).
-        """
+        """Every object that looks like the one inside ``box``."""
         ...
 
     def infer_from_text_and_box(
-        self,
-        image: np.ndarray,
-        text: str,
-        box: tuple[int, int, int, int],
+        self, image: np.ndarray, text: str, box: Box
     ) -> tuple[list[np.ndarray], list[float]]:
-        """
-        Combined text + box prompt.
-        Example: "find blue pipe objects within this box"
-        """
+        """Text prompt refined by a positive exemplar box."""
         ...
 
-    def close(self) -> None:
-        """Clean up resources."""
-        ...
+    # Automatic mask generation (SAM v1/v2): dicts with "segmentation" and "predicted_iou".
+    def generate_all(
+        self,
+        image: np.ndarray,
+        points_per_side: int = 32,
+        pred_iou_thresh: float = 0.88,
+        stability_score_thresh: float = 0.95,
+    ) -> list[dict[str, Any]]: ...

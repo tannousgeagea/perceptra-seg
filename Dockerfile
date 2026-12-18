@@ -44,11 +44,9 @@ RUN python3 -m venv --without-pip --system-site-packages /opt/venv
 
 WORKDIR /app
 
-COPY pyproject.toml README.md LICENSE MANIFEST.in ./
+COPY pyproject.toml README.md INSTALLATION.md LICENSE MANIFEST.in config.yaml ./
 COPY perceptra_seg/ ./perceptra_seg/
-COPY service/ ./service/
 COPY scripts/ ./scripts/
-COPY config.yaml ./
 
 # Single resolver pass so sam3's numpy<2 constraint is honoured by every package.
 # --no-build-isolation reuses the base image's torch (sam2 lists torch as a build
@@ -64,7 +62,7 @@ RUN --mount=type=bind,from=sam3-src,target=/tmp/sam3,rw \
     && printf '{"sam3_commit": "%s"}\n' "$(git -c safe.directory='*' -C /tmp/sam3 rev-parse HEAD)" \
         > /app/build-info.json \
     && cat /app/build-info.json \
-    && python -c "import sam3, sam2, segment_anything, perceptra_seg, service.main"
+    && python -c "import sam3, sam2, segment_anything, perceptra_seg.server.main"
 
 # Ubuntu 24.04 bases ship a default "ubuntu" user on UID 1000.
 RUN (userdel -r ubuntu 2>/dev/null || true) \
@@ -79,4 +77,4 @@ EXPOSE 8080
 HEALTHCHECK --interval=30s --timeout=10s --start-period=600s --retries=3 \
     CMD python -c "import json,sys,urllib.request; sys.exit(json.load(urllib.request.urlopen('http://localhost:8080/v1/healthz', timeout=5))['status'] != 'ok')"
 
-CMD ["uvicorn", "service.main:app", "--host", "0.0.0.0", "--port", "8080", "--workers", "1"]
+CMD ["uvicorn", "perceptra_seg.server.main:app", "--host", "0.0.0.0", "--port", "8080", "--workers", "1"]
