@@ -1,6 +1,6 @@
 """Example: calling a deployed perceptra-seg service with the packaged REST client.
 
-    docker compose up -d          # or: uvicorn service.main:app --port 8080
+    docker compose up -d          # or: uvicorn perceptra_seg.server.main:app --port 8080
     python examples/api_client.py --url http://localhost:29086 --api-key <key>
 """
 

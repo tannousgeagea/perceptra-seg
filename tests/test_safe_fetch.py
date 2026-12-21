@@ -1,4 +1,4 @@
-"""The one place a caller-supplied URL is fetched (utils/safe_fetch.py), and how the service uses it."""
+"""The one place a caller-supplied URL is fetched (server/safe_fetch.py), and how the service uses it."""
 
 import base64
 import io
@@ -12,9 +12,15 @@ from fastapi.testclient import TestClient
 from PIL import Image
 
 from perceptra_seg.config import SegmentorConfig
-from perceptra_seg.utils import safe_fetch
-from perceptra_seg.utils.safe_fetch import FetchError, FetchRefused, fetch, is_public, parse_allowed_hosts
-from service.main import create_app
+from perceptra_seg.server import safe_fetch
+from perceptra_seg.server.main import create_app
+from perceptra_seg.server.safe_fetch import (
+    FetchError,
+    FetchRefused,
+    fetch,
+    is_public,
+    parse_allowed_hosts,
+)
 from tests.fakes import make_segmentor
 
 

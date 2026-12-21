@@ -1,56 +1,57 @@
+"""Backend tests. Those marked ``weights`` load real checkpoints: ``pytest -m weights``."""
+
 import numpy as np
 import pytest
 
-from perceptra_seg.config import SegmentorConfig
 from perceptra_seg.backends.torch_sam_v1 import TorchSAMv1Backend
+from perceptra_seg.config import SegmentorConfig
 
 
 def test_torch_sam_v1_backend_init() -> None:
     """Test TorchSAMv1Backend initialization."""
     config = SegmentorConfig()
     config.runtime.device = "cpu"
-    
+
     backend = TorchSAMv1Backend(config)
     assert backend.config == config
     assert backend.device is None  # Not loaded yet
 
 
+@pytest.mark.weights
 def test_torch_sam_v1_checkpoint_path_resolution() -> None:
     """Test checkpoint path resolution."""
     config = SegmentorConfig()
     config.runtime.device = "cpu"
     config.model.encoder_variant = "vit_h"
-    
+
     backend = TorchSAMv1Backend(config)
-    
+
     # Should return URL or cached path
     path = backend._get_checkpoint_path()
     assert path is not None
     assert isinstance(path, str)
 
 
-@pytest.mark.skipif(
-    not __import__("importlib.util").util.find_spec("torch"),
-    reason="PyTorch not installed"
-)
+@pytest.mark.weights
 def test_backend_inference(config: SegmentorConfig) -> None:
     """Test backend inference (if PyTorch available)."""
     from perceptra_seg.backends.torch_sam_v1 import TorchSAMv1Backend
-    
+
     backend = TorchSAMv1Backend(config)
     backend.load()
-    
+
     # Create dummy image
     image = np.zeros((480, 640, 3), dtype=np.uint8)
     box = (100, 100, 300, 300)
-    
+
     mask, score = backend.infer_from_box(image, box)
-    
+
     assert mask.shape == (480, 640)
     assert 0 <= score <= 1
-    
+
     backend.close()
 
+@pytest.mark.weights
 @pytest.mark.skipif(
     not __import__("torch").cuda.is_available(), reason="torch.compile check needs a CUDA GPU"
 )
@@ -89,6 +90,7 @@ def test_compiled_encoder_matches_eager(model: str, module: str, precision: str)
         assert iou > 0.98 and abs(eager_score - compiled_score) < 0.02
 
 
+@pytest.mark.weights
 @pytest.mark.parametrize("model, precision", [("sam_v2", "fp16"), ("sam_v1", "fp16")])
 def test_compile_is_skipped_where_it_hurts(model: str, precision: str, monkeypatch: pytest.MonkeyPatch) -> None:
     """sam_v2 (slower) and sam_v1 under mixed precision (masks drift) never call torch.compile."""

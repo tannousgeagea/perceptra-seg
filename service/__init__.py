@@ -1,1 +1,0 @@
-"""FastAPI service for Segmentor."""

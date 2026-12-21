@@ -1,29 +1,20 @@
-"""Core Segmentor class."""
+"""Segmentor: one loaded SAM model plus prompt validation, mask clean-up and output encoding."""
 
-import hashlib
-import importlib.util
 import logging
 import time
 import uuid
-from pathlib import Path
 from typing import Any, Literal
 
 import numpy as np
-from PIL import Image
 
-from perceptra_seg.backends.base import BaseSAMBackend
+from perceptra_seg.backends import BaseSAMBackend, Box, Point, create_backend
 from perceptra_seg.config import SegmentorConfig
-from perceptra_seg.exceptions import (
-    BackendError,
-    InvalidPromptError,
-    ModelLoadError,
-    UnsupportedOperationError,
-)
+from perceptra_seg.exceptions import BackendError, InvalidPromptError, UnsupportedOperationError
 from perceptra_seg.models import SegmentationResult
-from perceptra_seg.utils.cache import EmbeddingCache
-from perceptra_seg.utils.image_io import load_image
+from perceptra_seg.utils.image_io import ImageInput, load_image
 from perceptra_seg.utils.mask_utils import (
     apply_morphology,
+    compute_iou,
     mask_to_png_bytes,
     mask_to_polygons,
     mask_to_rle,
@@ -32,634 +23,329 @@ from perceptra_seg.utils.mask_utils import (
 
 logger = logging.getLogger(__name__)
 
-
-def _require(module: str, pip_spec: str) -> None:
-    """Fail fast with an install hint if an optional model package is missing."""
-    if importlib.util.find_spec(module) is None:
-        raise ModelLoadError(f"'{module}' is not installed. Install it with:\n  pip install \"{pip_spec}\"")
+# Segmentor(model="sam_v2", device="cpu") instead of spelling out the config section.
+_SHORTCUTS = {
+    "model": ("model", "name"),
+    "backend": ("runtime", "backend"),
+    "device": ("runtime", "device"),
+    "precision": ("runtime", "precision"),
+    "checkpoint_path": ("model", "checkpoint_path"),
+    "encoder_variant": ("model", "encoder_variant"),
+}
 
 
 class Segmentor:
-    """Main segmentation interface supporting SAM v1, v2 and v3.
+    """Segmentation with SAM v1, v2 or v3.
+
+    Geometric prompts (box, points) work with every model and return one object per prompt.
+    Concept prompts (text, exemplar box) need ``sam_v3`` and return every matching instance.
+    Automatic segmentation needs ``sam_v1`` or ``sam_v2``. Asking a model for something it
+    cannot do raises ``UnsupportedOperationError``.
 
     Args:
-        config: SegmentorConfig instance or None to use defaults
-        **kwargs: Override specific config values
+        config: Full configuration; defaults to ``SegmentorConfig()``.
+        **kwargs: Overrides applied on top of ``config``: a shortcut (``model``, ``backend``,
+            ``device``, ``precision``, ``checkpoint_path``, ``encoder_variant``), a dotted
+            path (``**{"outputs.min_area_ratio": 0.01}``) or a bare field name that is
+            looked up in every section.
+
+    Images may be a numpy array, a PIL image, encoded bytes, a file path or an http(s) URL.
+    ``output_formats`` selects which of ``rle``, ``png``, ``polygons`` and ``numpy`` are filled
+    in on the results; it defaults to ``config.outputs.default_formats``.
     """
 
-    def __init__(
-        self,
-        config: SegmentorConfig | None = None,
-        **kwargs: Any,
-    ) -> None:
-        # Initialize configuration
-        if config is None:
-            config = SegmentorConfig()
-
-        # Apply kwargs overrides with smart mapping
-        # Common shortcuts for user convenience
-        shortcuts = {
-            "model": ("model", "name"),
-            "backend": ("runtime", "backend"),
-            "device": ("runtime", "device"),
-            "precision": ("runtime", "precision"),
-            "batch_size": ("runtime", "batch_size"),
-            "checkpoint_path": ("model", "checkpoint_path"),
-            "encoder_variant": ("model", "encoder_variant"),
-        }
-
-        # Apply kwargs overrides
+    def __init__(self, config: SegmentorConfig | None = None, **kwargs: Any) -> None:
+        config = config or SegmentorConfig()
         for key, value in kwargs.items():
             if "." in key:
                 section, field = key.split(".", 1)
                 if hasattr(config, section):
                     setattr(getattr(config, section), field, value)
-            elif key in shortcuts:
-                # Use shortcut mapping
-                section_name, field_name = shortcuts[key]
-                section = getattr(config, section_name)
-                setattr(section, field_name, value)
+            elif key in _SHORTCUTS:
+                section, field = _SHORTCUTS[key]
+                setattr(getattr(config, section), field, value)
             else:
-                # Try to find which config section this key belongs to
-                applied = False
-                for section_name in ["model", "runtime", "tiling", "outputs", "thresholds", 
-                                     "postprocess", "cache", "server", "logging"]:
-                    section = getattr(config, section_name, None)
-                    if section and hasattr(section, key):
-                        setattr(section, key, value)
-                        applied = True
+                for section in type(config).model_fields:
+                    if hasattr(getattr(config, section), key):
+                        setattr(getattr(config, section), key, value)
                         break
-                
-                if not applied:
-                    logger.warning(f"Unknown config parameter: {key}")
+                else:
+                    logger.warning("Unknown config parameter: %s", key)
 
         self.config = config
         self.backend: BaseSAMBackend | None = None
-        self.cache: EmbeddingCache | None = None
-
-        if self.config.cache.enabled:
-            self.cache = EmbeddingCache(max_size=self.config.cache.max_items)
-
         self._load_backend()
+
+    # --- Lifecycle ---
 
     def _load_backend(self) -> None:
-        """Load the appropriate backend based on configuration."""
-        backend_key = f"{self.config.runtime.backend}_{self.config.model.name}"
-
-        try:
-            if backend_key == "torch_sam_v1":
-                _require("segment_anything", "git+https://github.com/facebookresearch/segment-anything.git")
-                from perceptra_seg.backends.torch_sam_v1 import TorchSAMv1Backend
-
-                self.backend = TorchSAMv1Backend(self.config)
-            elif backend_key == "torch_sam_v2":
-                _require("sam2", "git+https://github.com/facebookresearch/sam2.git")
-                from perceptra_seg.backends.torch_sam_v2 import TorchSAMv2Backend
-
-                self.backend = TorchSAMv2Backend(self.config)
-            elif backend_key == "torch_sam_v3":
-                _require("sam3", "git+https://github.com/facebookresearch/sam3.git")
-                from perceptra_seg.backends.torch_sam_v3 import TorchSAMv3Backend
-
-                self.backend = TorchSAMv3Backend(self.config)
-            elif backend_key == "onnx_sam_v1":
-                from perceptra_seg.backends.onnx_sam_v1 import ONNXSAMv1Backend
-
-                self.backend = ONNXSAMv1Backend(self.config)
-            elif backend_key == "onnx_sam_v2":
-                from perceptra_seg.backends.onnx_sam_v2 import ONNXSAMv2Backend
-
-                self.backend = ONNXSAMv2Backend(self.config)
-            else:
-                raise BackendError(f"Unknown backend: {backend_key}")
-
-            self.backend.load()
-            logger.info(f"Loaded backend: {backend_key}")
-
-        except Exception as e:
-            raise ModelLoadError(f"Failed to load backend {backend_key}: {e}") from e
+        self.backend = create_backend(self.config)
+        logger.info("Loaded backend: %s_%s", self.config.runtime.backend, self.config.model.name)
 
     def set_backend(self, backend_name: str) -> None:
-        """Switch to a different backend.
-
-        Args:
-            backend_name: Name of backend ('torch' or 'onnx')
-        """
+        """Reload the model on a different runtime backend."""
         if self.backend is not None:
             self.backend.close()
-
-        self.config.runtime.backend = backend_name  # type: ignore
+        self.config.runtime.backend = backend_name  # type: ignore[assignment]
         self._load_backend()
 
+    def warmup(self, image_size: tuple[int, int] | None = None) -> None:
+        """Run one dummy forward pass so the first real request does not pay for it."""
+        height, width = image_size or (1024, 1024)
+        logger.info("Warming up model...")
+        try:
+            self.segment_from_box(np.zeros((height, width, 3), dtype=np.uint8), (100, 100, 200, 200))
+            logger.info("Warmup complete")
+        except Exception as e:
+            logger.warning("Warmup failed: %s", e)
+
+    def close(self) -> None:
+        if self.backend is not None:
+            self.backend.close()
+            self.backend = None
+
+    def __enter__(self) -> "Segmentor":
+        return self
+
+    def __exit__(self, *args: Any) -> None:
+        self.close()
+
+    # --- Geometric prompts: one object per prompt ---
+
     def segment_from_box(
-        self,
-        image: np.ndarray | Image.Image | bytes | str | Path,
-        box: tuple[int, int, int, int],
-        *,
-        output_formats: list[str] | None = None,
-        return_overlay: bool = False,
+        self, image: ImageInput, box: Box, *, output_formats: list[str] | None = None
     ) -> SegmentationResult:
-        """Segment object from bounding box.
-
-        Args:
-            image: Input image (numpy array, PIL Image, bytes, or path)
-            box: Bounding box as (x1, y1, x2, y2) in absolute pixels
-            output_formats: List of output formats ['rle', 'png', 'polygons', 'numpy']
-            return_overlay: Whether to return overlay visualization
-
-        Returns:
-            SegmentationResult with requested outputs
-        """
-        start_time = time.time()
-        request_id = str(uuid.uuid4())
-
-        # Load and validate image
-        img_array = load_image(image)
-        self._validate_box(box, img_array.shape)      #type: ignore
-
-        if output_formats is None:
-            output_formats = self.config.outputs.default_formats       #type: ignore
-
-        # Perform segmentation
-        if self.backend is None:
-            raise BackendError("Backend not loaded")
-
-        mask, score = self.backend.infer_from_box(img_array, box)
-
-        # Postprocess
-        mask = self._postprocess_mask(mask, img_array.shape)             #type: ignore
-
-        # Generate outputs
-        result = self._create_result(
-            mask=mask,
-            score=score,
-            output_formats=output_formats,                   #type: ignore
-            latency_ms=(time.time() - start_time) * 1000,
-            request_id=request_id,
-        )
-
-        return result
+        """The object inside ``box`` (x1, y1, x2, y2 in pixels)."""
+        start = time.time()
+        img = load_image(image)
+        self._validate_box(box, img.shape)
+        mask, score = self._backend_method("infer_from_box")(img, box)
+        return self._result(mask, score, self._formats(output_formats), _elapsed_ms(start))
 
     def segment_from_points(
-        self,
-        image: np.ndarray | Image.Image | bytes | str | Path,
-        points: list[tuple[int, int, int]],
-        *,
-        output_formats: list[str] | None = None,
-        return_overlay: bool = False,
+        self, image: ImageInput, points: list[Point], *, output_formats: list[str] | None = None
     ) -> SegmentationResult:
-        """Segment object from point prompts.
+        """The object selected by ``(x, y, label)`` points; label 1 = positive, 0 = negative."""
+        start = time.time()
+        img = load_image(image)
+        self._validate_points(points, img.shape)
+        mask, score = self._backend_method("infer_from_points")(img, points)
+        return self._result(mask, score, self._formats(output_formats), _elapsed_ms(start))
 
-        Args:
-            image: Input image
-            points: List of (x, y, label) where label is 1 (positive) or 0 (negative)
-            output_formats: List of output formats
-            return_overlay: Whether to return overlay
+    def segment_batch(
+        self,
+        image: ImageInput,
+        boxes: list[Box] | None = None,
+        points: list[list[Point]] | None = None,
+        *,
+        output_formats: list[str] | None = None,
+    ) -> list[SegmentationResult]:
+        """One result per box and per point set; the image is encoded once per prompt kind.
 
-        Returns:
-            SegmentationResult with requested outputs
+        Example:
+            >>> results = seg.segment_batch(image, boxes=[(100, 100, 300, 300), (400, 200, 600, 500)])
         """
-        start_time = time.time()
-        request_id = str(uuid.uuid4())
-
-        img_array = load_image(image)
-        self._validate_points(points, img_array.shape)            #type: ignore
-
-        if output_formats is None:
-            output_formats = self.config.outputs.default_formats          #type: ignore
-
-        if self.backend is None:
-            raise BackendError("Backend not loaded")
-
-        mask, score = self.backend.infer_from_points(img_array, points)
-        mask = self._postprocess_mask(mask, img_array.shape)          #type: ignore
- 
-        result = self._create_result(
-            mask=mask,
-            score=score,
-            output_formats=output_formats,         #type: ignore
-            latency_ms=(time.time() - start_time) * 1000,
-            request_id=request_id,
-        )
-
-        return result
-
-    def segment_from_text(
-        self,
-        image: np.ndarray | Image.Image | bytes | str | Path,
-        text: str,
-        *,
-        output_formats: list[str] | None = None,
-    ) -> list[SegmentationResult]:
-        """Segment using SAM3 text prompt."""
-        start_time = time.time()
-
-        if self.backend is None:
-            raise BackendError("Backend not loaded")
-
+        start = time.time()
         img = load_image(image)
-
-        masks, scores = self._backend_method("infer_from_text")(img, text)
-        total_latency = (time.time() - start_time) * 1000
-        per_item_latency = total_latency / len(masks) if masks else total_latency
-
-        results = []
-        for mask, score in zip(masks, scores):
-            mask = self._postprocess_mask(mask, img.shape)   # type: ignore
-            result = self._create_result(
-                mask=mask,
-                score=score,
-                output_formats=output_formats or self.config.outputs.default_formats,  # type: ignore
-                latency_ms=per_item_latency,
-                request_id=str(uuid.uuid4()),
-            )
-            results.append(result)
-
-        return results
-
-    def segment_from_exemplar_box(
-        self,
-        image: np.ndarray | Image.Image | bytes | str | Path,
-        box: tuple[int, int, int, int],
-        *,
-        output_formats: list[str] | None = None,
-    ) -> list[SegmentationResult]:
-        """Segment using SAM3 exemplar visual prompt."""
-        start_time = time.time()
-
-        if self.backend is None:
-            raise BackendError("Backend not loaded")
-
-        img = load_image(image)
-        self._validate_box(box, img.shape)    #type: ignore
-
-        masks, scores = self._backend_method("infer_from_exemplar_box")(img, box)
-        total_latency = (time.time() - start_time) * 1000
-        per_item_latency = total_latency / len(masks) if masks else total_latency
-
-        results = []
-        for mask, score in zip(masks, scores):
-            mask = self._postprocess_mask(mask, img.shape)      # type: ignore
-            results.append(
-                self._create_result(
-                    mask=mask,
-                    score=score,
-                    output_formats=output_formats or self.config.outputs.default_formats,   # type: ignore
-                    latency_ms=per_item_latency,
-                    request_id=str(uuid.uuid4()),
-                )
-            )
-
-        return results
-
-    def segment_from_text_and_box(
-        self,
-        image: np.ndarray | Image.Image | bytes | str | Path,
-        text: str,
-        box: tuple[int, int, int, int],
-        *,
-        output_formats: list[str] | None = None,
-    ) -> list[SegmentationResult]:
-        """Segment using combined text + box prompts."""
-        start_time = time.time()
-        if self.backend is None:
-            raise BackendError("Backend not loaded")
-
-        img = load_image(image)
-        self._validate_box(box, img.shape)  # type: ignore
-
-        masks, scores = self._backend_method("infer_from_text_and_box")(img, text, box)
-        total_latency = (time.time() - start_time) * 1000
-        per_item_latency = total_latency / len(masks) if masks else total_latency
-
-        results = []
-        for mask, score in zip(masks, scores):
-            mask = self._postprocess_mask(mask, img.shape) # type: ignore
-            results.append(
-                self._create_result(
-                    mask=mask,
-                    score=score,
-                    output_formats=output_formats or self.config.outputs.default_formats,  # type: ignore
-                    latency_ms=per_item_latency,
-                    request_id=str(uuid.uuid4()),
-                )
-            )
-
+        formats = self._formats(output_formats)
+        results: list[SegmentationResult] = []
+        if boxes:
+            for box in boxes:
+                self._validate_box(box, img.shape)
+            masks, scores = self._backend_method("infer_from_boxes_batch")(img, boxes)
+            results.extend(self._results(masks, scores, formats, start))
+        if points:
+            points_start = time.time()
+            for point_set in points:
+                self._validate_points(point_set, img.shape)
+            masks, scores = self._backend_method("infer_from_points_batch")(img, points)
+            results.extend(self._results(masks, scores, formats, points_start))
         return results
 
     def segment(
         self,
-        image: np.ndarray | Image.Image | bytes | str | Path,
-        boxes: list[tuple[int, int, int, int]] | None = None,
-        points: list[tuple[int, int, int]] | None = None,
+        image: ImageInput,
+        boxes: list[Box] | None = None,
+        points: list[Point] | None = None,
         text: str | None = None,
-        exemplar_box: tuple[int, int, int, int] | None = None,
+        exemplar_box: Box | None = None,
         *,
         strategy: Literal["merge", "largest", "all"] = "largest",
         output_formats: list[str] | None = None,
-        return_overlay: bool = False,
     ) -> list[SegmentationResult]:
-        """Segment with multiple prompts.
+        """Several prompts on one image, combined per ``strategy``.
 
-        Args:
-            image: Input image
-            boxes: List of bounding boxes
-            points: List of point prompts
-            strategy: How to handle multiple masks ('merge', 'largest', 'all')
-            output_formats: List of output formats
-            return_overlay: Whether to return overlay
-
-        Returns:
-            List of SegmentationResult instances
+        ``boxes`` give one object each, ``points`` are a single point set for one object,
+        ``text`` and ``exemplar_box`` (SAM3) give every matching instance. ``largest`` keeps
+        the biggest mask, ``merge`` unions them (needs ``numpy`` in ``output_formats``) and
+        ``all`` returns everything.
         """
         if not any([boxes, points, text, exemplar_box]):
             raise InvalidPromptError("Must provide at least one of boxes, points, text or exemplar_box")
 
-        image = load_image(image)  # decode/fetch once for all prompt types
+        img = load_image(image)  # decode/fetch once for all prompt types
         results: list[SegmentationResult] = []
         if boxes or points:
             results.extend(
                 self.segment_batch(
-                    image,
-                    boxes=boxes,
-                    points=[points] if points else None,
-                    output_formats=output_formats,
-                    return_overlay=return_overlay,
+                    img, boxes=boxes, points=[points] if points else None, output_formats=output_formats
                 )
             )
-        # Semantic prompts (SAM3)
         if text:
-            results.extend(self.segment_from_text(image, text, output_formats=output_formats))
+            results.extend(self.segment_from_text(img, text, output_formats=output_formats))
         if exemplar_box:
-            results.extend(
-                self.segment_from_exemplar_box(image, exemplar_box, output_formats=output_formats)
-            )
+            results.extend(self.segment_from_exemplar_box(img, exemplar_box, output_formats=output_formats))
 
-        # Apply strategy
         if strategy == "largest" and len(results) > 1:
             return [max(results, key=lambda r: r.area)]
         if strategy == "merge" and len(results) > 1:
             if any(r.mask is None for r in results):
                 raise BackendError("Cannot merge: numpy format required. Add 'numpy' to output_formats")
-            merged_mask = np.logical_or.reduce([r.mask for r in results])
+            merged = np.logical_or.reduce([r.mask for r in results]).astype(np.uint8)
             return [
-                self._create_result(
-                    mask=merged_mask.astype(np.uint8),
-                    score=float(np.mean([r.score for r in results])),
-                    output_formats=output_formats or self.config.outputs.default_formats,  # type: ignore
-                    latency_ms=sum(r.latency_ms for r in results),
-                    request_id=str(uuid.uuid4()),
+                self._result(
+                    merged,
+                    float(np.mean([r.score for r in results])),
+                    output_formats or self.config.outputs.default_formats,
+                    sum(r.latency_ms for r in results),
+                    postprocess=False,
                 )
             ]
-
         return results
 
-    def segment_batch(
+    def segment_auto(
         self,
-        image: np.ndarray | Image.Image | bytes | str | Path,
-        boxes: list[tuple[int, int, int, int]] | None = None,
-        points: list[list[tuple[int, int, int]]] | None = None,
+        image: ImageInput,
         *,
+        points_per_side: int = 32,
+        pred_iou_thresh: float = 0.88,
+        stability_score_thresh: float = 0.95,
         output_formats: list[str] | None = None,
-        return_overlay: bool = False,
     ) -> list[SegmentationResult]:
-        """Segment multiple objects in the same image efficiently.
-        
+        """Every object in the image, no prompts (SAM v1/v2 automatic mask generator).
+
         Args:
-            image: Input image
-            boxes: List of bounding boxes [(x1,y1,x2,y2), ...]
-            points: List of point prompts [[(x,y,label), ...], ...]
-            output_formats: List of output formats
-            return_overlay: Whether to return overlay
-            
-        Returns:
-            List of SegmentationResult, one per prompt
-            
-        Example:
-            >>> boxes = [(100,100,300,300), (400,200,600,500)]
-            >>> results = seg.segment_batch(image, boxes=boxes)
-            >>> print(f"Segmented {len(results)} objects")
+            points_per_side: Grid density of the sampled point prompts.
+            pred_iou_thresh: Minimum predicted IoU for a mask to be kept.
+            stability_score_thresh: Minimum stability score for a mask to be kept.
         """
-        start_time = time.time()
-        
-        # Load image once
-        img_array = load_image(image)
-        
-        if output_formats is None:
-            output_formats = self.config.outputs.default_formats               #type: ignore
-        
-        if self.backend is None:
-            raise BackendError("Backend not loaded")
-        
-        results = []
-        
-        # Process boxes in batch
-        if boxes:
-            # Validate all boxes first
-            for box in boxes:
-                self._validate_box(box, img_array.shape)               #type: ignore
-            
-            # Backend batch inference
-            masks, scores = self.backend.infer_from_boxes_batch(img_array, boxes)
-            total_latency = (time.time() - start_time) * 1000
-            per_item_latency = total_latency / len(masks) if masks else 0
+        start = time.time()
+        img = load_image(image)
+        raw_masks = self._backend_method("generate_all")(
+            img,
+            points_per_side=points_per_side,
+            pred_iou_thresh=pred_iou_thresh,
+            stability_score_thresh=stability_score_thresh,
+        )
+        masks = [m["segmentation"].astype(np.uint8) for m in raw_masks]
+        scores = [float(m.get("predicted_iou", m.get("stability_score", 0.9))) for m in raw_masks]
+        return self._results(masks, scores, self._formats(output_formats), start)
 
-            for mask, score in zip(masks, scores):
-                mask = self._postprocess_mask(mask, img_array.shape)          #type: ignore
-                result = self._create_result(
-                    mask=mask,
-                    score=score,
-                    output_formats=output_formats,               #type: ignore
-                    latency_ms=per_item_latency,
-                    request_id=str(uuid.uuid4()),
-                )
-                results.append(result)
-        
-        # Process points in batch
-        if points:
-            points_start = time.time()
+    # --- Concept prompts (SAM3): every matching instance ---
 
-            # Validate all points first
-            for point_list in points:
-                self._validate_points(point_list, img_array.shape)          #type: ignore
-            
-            # Backend batch inference
-            masks, scores = self.backend.infer_from_points_batch(img_array, points)
-            total_latency = (time.time() - points_start) * 1000
-            per_item_latency = total_latency / len(masks) if masks else 0
-            
-            for mask, score in zip(masks, scores):
-                mask = self._postprocess_mask(mask, img_array.shape)          #type: ignore
-                result = self._create_result(
-                    mask=mask,
-                    score=score,
-                    output_formats=output_formats,                   #type: ignore
-                    latency_ms=per_item_latency,
-                    request_id=str(uuid.uuid4()),
-                )
-                results.append(result)
-        
-        return results
-    
+    def segment_from_text(
+        self, image: ImageInput, text: str, *, output_formats: list[str] | None = None
+    ) -> list[SegmentationResult]:
+        """Every instance of the concept described by ``text``."""
+        start = time.time()
+        img = load_image(image)
+        masks, scores = self._backend_method("infer_from_text")(img, text)
+        return self._results(masks, scores, output_formats or self.config.outputs.default_formats, start)
+
+    def segment_from_exemplar_box(
+        self, image: ImageInput, box: Box, *, output_formats: list[str] | None = None
+    ) -> list[SegmentationResult]:
+        """Every object visually similar to the one inside ``box``."""
+        start = time.time()
+        img = load_image(image)
+        self._validate_box(box, img.shape)
+        masks, scores = self._backend_method("infer_from_exemplar_box")(img, box)
+        return self._results(masks, scores, output_formats or self.config.outputs.default_formats, start)
+
+    def segment_from_text_and_box(
+        self, image: ImageInput, text: str, box: Box, *, output_formats: list[str] | None = None
+    ) -> list[SegmentationResult]:
+        """Text prompt refined by a positive exemplar box."""
+        start = time.time()
+        img = load_image(image)
+        self._validate_box(box, img.shape)
+        masks, scores = self._backend_method("infer_from_text_and_box")(img, text, box)
+        return self._results(masks, scores, output_formats or self.config.outputs.default_formats, start)
+
     def segment_from_text_batch(
         self,
-        image: np.ndarray | Image.Image | bytes | str | Path,
+        image: ImageInput,
         text_prompts: list[str],
         *,
         output_formats: list[str] | None = None,
         min_score: float = 0.0,
     ) -> dict[str, list[SegmentationResult]]:
-        """Segment multiple concepts efficiently with shared image encoding.
-        
-        Args:
-            image: Input image
-            text_prompts: List of text queries ["person", "car", "dog"]
-            output_formats: Output formats
-            min_score: Filter results below this confidence
-            
-        Returns:
-            Dict mapping text prompt to list of results
-            
+        """Several concepts in one image with a shared encoding; results keyed by prompt.
+
         Example:
-            >>> results = seg.segment_from_text_batch(img, ["apple", "leaf", "stem"])
+            >>> results = seg.segment_from_text_batch(img, ["apple", "leaf", "stem"], min_score=0.5)
             >>> print(f"Found {len(results['apple'])} apples")
-            >>> for result in results['apple']:
-            >>>     print(f"  Score: {result.score:.2f}")
         """
-        start_time = time.time()
-        
-        if self.backend is None:
-            raise BackendError("Backend not loaded")
-        
+        start = time.time()
         img = load_image(image)
-        
-        # Efficient batch inference with shared encoding
-        masks_dict, scores_dict = self._backend_method("infer_from_text_batch")(img, text_prompts)
-        
-        total_latency = (time.time() - start_time) * 1000
-        
-        # Organize results by text prompt
-        results_dict = {}
-        
+        masks_by_text, scores_by_text = self._backend_method("infer_from_text_batch")(img, text_prompts)
+        total_ms = _elapsed_ms(start)
+        formats = output_formats or self.config.outputs.default_formats
+
+        results: dict[str, list[SegmentationResult]] = {}
         for text in text_prompts:
-            masks = masks_dict.get(text, [])
-            scores = scores_dict.get(text, [])
-            
-            per_prompt_latency = total_latency / len(text_prompts)
-            per_item_latency = per_prompt_latency / len(masks) if masks else per_prompt_latency
-            
-            results = []
-            for mask, score in zip(masks, scores):
-                # Filter by score
-                if score < min_score:
-                    continue
-                
-                mask = self._postprocess_mask(mask, img.shape)
-                result = self._create_result(
-                    mask=mask,
-                    score=score,
-                    output_formats=output_formats or self.config.outputs.default_formats,
-                    latency_ms=per_item_latency,
-                    request_id=str(uuid.uuid4()),
-                )
-                results.append(result)
-            
-            results_dict[text] = results
-        
-        return results_dict
+            pairs = list(zip(masks_by_text.get(text, []), scores_by_text.get(text, [])))
+            per_prompt_ms = total_ms / len(text_prompts)
+            per_item_ms = per_prompt_ms / len(pairs) if pairs else per_prompt_ms
+            results[text] = [
+                self._result(mask, score, formats, per_item_ms) for mask, score in pairs if score >= min_score
+            ]
+        return results
 
     def segment_from_text_batch_merged(
         self,
-        image: np.ndarray | Image.Image | bytes | str | Path,
+        image: ImageInput,
         text_prompts: list[str],
         *,
         output_formats: list[str] | None = None,
         min_score: float = 0.0,
         iou_threshold: float = 0.8,
     ) -> list[SegmentationResult]:
-        """Multi-text with overlap removal (NMS-style deduplication).
-        
-        Args:
-            image: Input image
-            text_prompts: List of text queries
-            min_score: Minimum confidence
-            iou_threshold: Remove masks with IoU > threshold (keeps highest score)
-            
-        Returns:
-            Flat list of deduplicated results with text labels
-            
-        Example:
-            >>> results = seg.segment_from_text_batch_merged(
-            ...     img, ["apple", "fruit"], iou_threshold=0.7
-            ... )
+        """``segment_from_text_batch`` flattened and de-duplicated across prompts.
+
+        Results are labelled with their prompt (``text_label``) and visited best score first;
+        one that overlaps an already kept mask by more than ``iou_threshold`` is dropped.
+        Masks are compared as numpy arrays, so ``output_formats`` must include ``numpy``
+        (the default here) for the de-duplication to apply.
         """
-        from perceptra_seg.utils.mask_utils import compute_iou
-        
-        # Get all results
-        results_dict = self.segment_from_text_batch(
-            image, text_prompts, 
-            output_formats=output_formats or ["numpy"],
-            min_score=min_score
+        by_text = self.segment_from_text_batch(
+            image, text_prompts, output_formats=output_formats or ["numpy"], min_score=min_score
         )
-        
-        # Flatten with text labels
-        all_results = []
-        for text, results in results_dict.items():
+        candidates = []
+        for text, results in by_text.items():
             for result in results:
-                result.text_label = text  # Add label attribute
-                all_results.append(result)
-        
-        # Sort by score (descending)
-        all_results.sort(key=lambda r: r.score, reverse=True)
-        
-        # NMS-style deduplication
-        kept = []
-        for result in all_results:
-            # Check overlap with kept results
-            should_keep = True
-            for kept_result in kept:
-                if result.mask is not None and kept_result.mask is not None:
-                    iou = compute_iou(result.mask, kept_result.mask)
-                    if iou > iou_threshold:
-                        should_keep = False
-                        break
-            
-            if should_keep:
+                result.text_label = text
+                candidates.append(result)
+        candidates.sort(key=lambda r: r.score, reverse=True)
+
+        kept: list[SegmentationResult] = []
+        for result in candidates:
+            duplicate = any(
+                result.mask is not None
+                and other.mask is not None
+                and compute_iou(result.mask, other.mask) > iou_threshold
+                for other in kept
+            )
+            if not duplicate:
                 kept.append(result)
-        
         return kept
 
-
-    def warmup(self, image_size: tuple[int, int] | None = None) -> None:
-        """Warm up the model with a dummy forward pass.
-
-        Args:
-            image_size: Optional image size (height, width)
-        """
-        if image_size is None:
-            image_size = (1024, 1024)
-
-        dummy_image = np.zeros((*image_size, 3), dtype=np.uint8)
-        dummy_box = (100, 100, 200, 200)
-
-        logger.info("Warming up model...")
-        try:
-            self.segment_from_box(dummy_image, dummy_box)
-            logger.info("Warmup complete")
-        except Exception as e:
-            logger.warning(f"Warmup failed: {e}")
-
-    def close(self) -> None:
-        """Clean up resources."""
-        if self.backend is not None:
-            self.backend.close()
-            self.backend = None
+    # --- Helpers ---
 
     def _backend_method(self, name: str) -> Any:
-        """Return a backend capability, or raise if the loaded model lacks it.
+        """A backend capability, or ``UnsupportedOperationError`` if the loaded model lacks it.
 
-        Backends may omit a method or define it as a stub raising NotImplementedError;
-        both surface as UnsupportedOperationError.
+        Backends may omit a method or define it as a stub raising NotImplementedError.
         """
         if self.backend is None:
             raise BackendError("Backend not loaded")
@@ -679,23 +365,17 @@ class Segmentor:
 
         return call
 
-    def _validate_box(
-        self, box: tuple[int, int, int, int], image_shape: tuple[int, int, int]
-    ) -> None:
-        """Validate bounding box coordinates."""
+    @staticmethod
+    def _validate_box(box: Box, image_shape: tuple[int, ...]) -> None:
         x1, y1, x2, y2 = box
         h, w = image_shape[:2]
-
         if x1 < 0 or y1 < 0 or x2 > w or y2 > h:
             raise InvalidPromptError(f"Box {box} out of image bounds ({w}x{h})")
-
         if x2 <= x1 or y2 <= y1:
             raise InvalidPromptError(f"Invalid box dimensions: {box}")
 
-    def _validate_points(
-        self, points: list[tuple[int, int, int]], image_shape: tuple[int, int, int]
-    ) -> None:
-        """Validate point coordinates."""
+    @staticmethod
+    def _validate_points(points: list[Point], image_shape: tuple[int, ...]) -> None:
         h, w = image_shape[:2]
         for x, y, label in points:
             if x < 0 or y < 0 or x >= w or y >= h:
@@ -703,88 +383,28 @@ class Segmentor:
             if label not in (0, 1):
                 raise InvalidPromptError(f"Point label must be 0 or 1, got {label}")
 
-    def segment_auto(
-        self,
-        image: "np.ndarray | Image.Image | bytes | str | Path",
-        *,
-        points_per_side: int = 32,
-        pred_iou_thresh: float = 0.88,
-        stability_score_thresh: float = 0.95,
-        output_formats: "list[str] | None" = None,
-    ) -> "list[SegmentationResult]":
-        """Auto-segment entire image — no prompts required.
+    def _formats(self, output_formats: list[str] | None) -> list[str]:
+        return self.config.outputs.default_formats if output_formats is None else output_formats  # type: ignore[return-value]
 
-        Uses SamAutomaticMaskGenerator (v1/v2) to generate all masks.
-        Only supported for torch_sam_v1 and torch_sam_v2 backends.
+    def _results(
+        self, masks: list[np.ndarray], scores: list[float], formats: list[str], start: float
+    ) -> list[SegmentationResult]:
+        """One result per mask; the time since ``start`` is split evenly across them."""
+        total_ms = _elapsed_ms(start)
+        per_item_ms = total_ms / len(masks) if masks else total_ms
+        return [self._result(mask, score, formats, per_item_ms) for mask, score in zip(masks, scores)]
 
-        Args:
-            image: Input image
-            points_per_side: Grid density for automatic point sampling
-            pred_iou_thresh: Minimum predicted IoU to keep a mask
-            stability_score_thresh: Minimum stability score to keep a mask
-            output_formats: List of output formats
-
-        Returns:
-            List of SegmentationResult, one per detected object
-        """
-        start_time = time.time()
-
-        if self.backend is None:
-            raise BackendError("Backend not loaded")
-
-        img_array = load_image(image)
-
-        if output_formats is None:
-            output_formats = self.config.outputs.default_formats  # type: ignore
-
-        raw_masks = self._backend_method("generate_all")(
-            img_array,
-            points_per_side=points_per_side,
-            pred_iou_thresh=pred_iou_thresh,
-            stability_score_thresh=stability_score_thresh,
-        )
-
-        results = []
-        total_latency = (time.time() - start_time) * 1000
-        per_item_latency = total_latency / len(raw_masks) if raw_masks else total_latency
-
-        for mask_data in raw_masks:
-            mask = mask_data["segmentation"].astype(np.uint8)
-            score = float(mask_data.get("predicted_iou", mask_data.get("stability_score", 0.9)))
-
-            mask = self._postprocess_mask(mask, img_array.shape)  # type: ignore
-            result = self._create_result(
-                mask=mask,
-                score=score,
-                output_formats=output_formats,  # type: ignore
-                latency_ms=per_item_latency,
-                request_id=str(uuid.uuid4()),
-            )
-            results.append(result)
-
-        return results
-
-    def _postprocess_mask(self, mask: np.ndarray, image_shape: tuple[int, int, int]) -> np.ndarray:
-        """Apply postprocessing to mask."""
-        if self.config.postprocess.remove_small_components:
-            min_area = int(self.config.outputs.min_area_ratio * mask.size)
-            mask = remove_small_components(mask, min_area=min_area)
-
-        if self.config.postprocess.morphological_closing:
-            kernel_size = self.config.postprocess.closing_kernel_size
-            mask = apply_morphology(mask, operation="closing", kernel_size=kernel_size)
-
-        return mask
-
-    def _create_result(
+    def _result(
         self,
         mask: np.ndarray,
         score: float,
-        output_formats: list[str],
+        formats: list[str],
         latency_ms: float,
-        request_id: str,
+        *,
+        postprocess: bool = True,
     ) -> SegmentationResult:
-        """Create SegmentationResult from mask and metadata."""
+        if postprocess:
+            mask = self._postprocess_mask(mask)
         result = SegmentationResult(
             score=score,
             area=int(np.sum(mask)),
@@ -794,18 +414,15 @@ class Segmentor:
                 "backend": self.config.runtime.backend,
                 "device": self.config.runtime.device,
             },
-            request_id=request_id,
+            request_id=str(uuid.uuid4()),
         )
-
-        # Compute bbox
         if np.any(mask):
             coords = np.argwhere(mask)
             y1, x1 = coords.min(axis=0)
             y2, x2 = coords.max(axis=0)
             result.bbox = (int(x1), int(y1), int(x2), int(y2))
 
-        # Generate requested outputs
-        for fmt in output_formats:
+        for fmt in formats:
             if fmt == "numpy":
                 result.mask = mask
             elif fmt == "rle":
@@ -818,13 +435,17 @@ class Segmentor:
                 )
             elif fmt == "png":
                 result.png_bytes = mask_to_png_bytes(mask)
-
         return result
 
-    def __enter__(self) -> "Segmentor":
-        """Context manager entry."""
-        return self
+    def _postprocess_mask(self, mask: np.ndarray) -> np.ndarray:
+        if self.config.postprocess.remove_small_components:
+            mask = remove_small_components(mask, min_area=int(self.config.outputs.min_area_ratio * mask.size))
+        if self.config.postprocess.morphological_closing:
+            mask = apply_morphology(
+                mask, operation="closing", kernel_size=self.config.postprocess.closing_kernel_size
+            )
+        return mask
 
-    def __exit__(self, *args: Any) -> None:
-        """Context manager exit."""
-        self.close()
+
+def _elapsed_ms(start: float) -> float:
+    return (time.time() - start) * 1000

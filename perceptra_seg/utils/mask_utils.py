@@ -14,7 +14,11 @@ logger = logging.getLogger(__name__)
 
 
 def mask_to_rle(mask: np.ndarray) -> dict[str, Any]:
-    """Convert binary mask to COCO RLE format."""
+    """Binary mask -> ``{"size": [h, w], "counts": [start, length, start, length, ...]}``.
+
+    ``start`` is the 1-based index of a run of 1s in the column-major (Fortran-order) pixel
+    sequence. This is not COCO RLE (alternating 0/1 run lengths): pycocotools cannot decode it.
+    """
     pixels = mask.flatten(order="F")
     pixels = np.concatenate([[0], pixels, [0]])
     runs = np.where(pixels[1:] != pixels[:-1])[0] + 1

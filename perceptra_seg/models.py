@@ -1,26 +1,30 @@
-"""Data models for Segmentor."""
+"""The result of segmenting one object."""
 
+import base64
 from dataclasses import dataclass, field
-from typing import Any, Optional
+from typing import Any
 
 import numpy as np
 
 
 @dataclass
 class SegmentationResult:
-    """Result from a segmentation operation.
+    """A mask and its metadata; only the output formats that were requested are filled in.
 
     Attributes:
-        mask: Binary mask as numpy array (HxW) if requested
-        polygons: List of polygon contours, each as list of (x,y) tuples
-        rle: COCO RLE dictionary with 'size' and 'counts'
-        png_bytes: PNG-encoded mask bytes
-        score: Confidence score from model (0-1)
-        area: Number of pixels in mask
-        bbox: Bounding box as (x1, y1, x2, y2) or None
-        latency_ms: Total processing time in milliseconds
-        model_info: Dict with model name, backend, device info
-        request_id: Unique identifier for this request
+        mask: HxW uint8 array, when "numpy" was requested
+        polygons: Outlines as lists of (x, y), when "polygons" was requested
+        rle: ``{"size": [h, w], "counts": [...]}``, when "rle" was requested
+            (see ``utils.mask_utils.mask_to_rle`` for the encoding)
+        png_bytes: PNG-encoded mask, when "png" was requested
+        score: Model confidence (0-1)
+        area: Number of mask pixels
+        bbox: (x1, y1, x2, y2) of the mask, None if it is empty
+        latency_ms: Processing time attributed to this result
+        model_info: Model name, backend and device
+        request_id: Unique identifier of this result
+        text_label: Prompt that produced it (set by ``segment_from_text_batch_merged``)
+        metadata: Free for the caller's use
     """
 
     mask: np.ndarray | None = None
@@ -33,12 +37,12 @@ class SegmentationResult:
     latency_ms: float = 0.0
     model_info: dict[str, Any] = field(default_factory=dict)
     request_id: str = ""
-    text_label: Optional[str] = None  # Add this field
-    metadata: dict[str, Any] = field(default_factory=dict) 
+    text_label: str | None = None
+    metadata: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
-        """Convert to dictionary, excluding None values and numpy arrays."""
-        result = {
+        """JSON-serialisable form; the numpy mask is never included."""
+        result: dict[str, Any] = {
             "score": self.score,
             "area": self.area,
             "bbox": self.bbox,
@@ -51,7 +55,5 @@ class SegmentationResult:
         if self.polygons is not None:
             result["polygons"] = self.polygons
         if self.png_bytes is not None:
-            import base64
-
             result["png_base64"] = base64.b64encode(self.png_bytes).decode()
         return result

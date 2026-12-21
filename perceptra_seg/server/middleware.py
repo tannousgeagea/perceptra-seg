@@ -1,11 +1,11 @@
-"""Custom middleware for the service."""
+"""Structured request logging."""
 
 import json
 import logging
 import time
 import uuid
-
 from typing import Any
+
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.requests import Request
 from starlette.responses import Response
@@ -26,10 +26,8 @@ class LoggingMiddleware(BaseHTTPMiddleware):
         request_id = str(uuid.uuid4())
         start_time = time.time()
 
-        # Add request ID to state
         request.state.request_id = request_id
 
-        # Log request
         log_data = {
             "event": "request_started",
             "request_id": request_id,
@@ -39,22 +37,21 @@ class LoggingMiddleware(BaseHTTPMiddleware):
         }
         logger.info(json.dumps(log_data))
 
-        # Process request
+        status_code = 500
         try:
             response = await call_next(request)
-        except Exception as e:
+            status_code = response.status_code
+        except Exception:
             logger.exception("Request failed")
             raise
         finally:
-            # Log response
-            duration_ms = (time.time() - start_time) * 1000
             log_data = {
                 "event": "request_completed",
                 "request_id": request_id,
                 "method": request.method,
                 "path": request.url.path,
-                "status_code": response.status_code if "response" in locals() else 500,
-                "duration_ms": duration_ms,
+                "status_code": status_code,
+                "duration_ms": (time.time() - start_time) * 1000,
             }
             logger.info(json.dumps(log_data))
 

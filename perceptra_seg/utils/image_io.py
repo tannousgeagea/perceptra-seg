@@ -9,10 +9,10 @@ from PIL import Image
 
 from perceptra_seg.exceptions import ImageLoadError
 
+ImageInput = np.ndarray | Image.Image | bytes | str | Path
 
-def load_image(
-    image: np.ndarray | Image.Image | bytes | str | Path, timeout: int = 10
-) -> np.ndarray:
+
+def load_image(image: ImageInput, timeout: int = 10) -> np.ndarray:
     """Load image from various sources.
 
     Args:

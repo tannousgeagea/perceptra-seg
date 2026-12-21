@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "perceptra-seg"
-version = "0.3.0"
-description = "Production-grade segmentation tool with SAM v1/v2/v3 support"
+dynamic = ["version"]
+description = "Segmentation with SAM v1/v2/v3: Python SDK, REST server and REST client"
 authors = [{name = "Tannous Geagea", email = "tannousgeagea@hotmail.com"}]
 readme = "README.md"
 requires-python = ">=3.10"
@@ -20,6 +20,7 @@ classifiers = [
     "Programming Language :: Python :: 3.12",
 ]
 
+# Enough for the REST client (perceptra_seg.client) and for importing the package.
 dependencies = [
     "numpy>=1.24.0",
     "pillow>=10.0.0",
@@ -28,39 +29,16 @@ dependencies = [
     "pydantic>=2.0.0",
     "pyyaml>=6.0",
     "requests>=2.31.0",
-    "typing-extensions>=4.8.0",
 ]
 
 [project.optional-dependencies]
+# The SDK: running models in-process. The SAM model code itself is installed from GitHub
+# (see INSTALLATION.md); PyPI packages cannot depend on git URLs.
 torch = [
     "torch>=2.0.0",
     "torchvision>=0.15.0",
 ]
-onnx = [
-    "onnxruntime>=1.16.0",
-    "onnxruntime-gpu>=1.16.0",
-]
-server = [
-    "fastapi>=0.104.0",
-    "uvicorn[standard]>=0.24.0",
-    "python-multipart>=0.0.6",
-    "prometheus-client>=0.19.0",
-]
-dev = [
-    "pytest>=7.4.0",
-    "pytest-cov>=4.1.0",
-    "pytest-asyncio>=0.21.0",
-    "black>=23.11.0",
-    "isort>=5.12.0",
-    "ruff>=0.1.5",
-    "mypy>=1.7.0",
-    "pre-commit>=3.5.0",
-    "httpx>=0.25.0",
-]
-
-# SAM3 model code is installed from the official repo (always latest):
-#   pip install "git+https://github.com/facebookresearch/sam3.git"
-# These are runtime imports of sam3 that it does not declare itself
+# Runtime imports of sam3 that it does not declare itself
 # (it imports pkg_resources, which setuptools>=81 no longer ships).
 sam3 = [
     "einops",
@@ -68,13 +46,22 @@ sam3 = [
     "psutil",
     "setuptools<81",
 ]
-
-docs = [
-    "mkdocs>=1.5.0",
-    "mkdocs-material>=9.4.0",
+# The REST server (perceptra_seg.server).
+server = [
+    "fastapi>=0.104.0",
+    "uvicorn[standard]>=0.24.0",
+    "prometheus-client>=0.19.0",
+]
+dev = [
+    "pytest>=7.4.0",
+    "pytest-cov>=4.1.0",
+    "httpx>=0.25.0",
+    "ruff>=0.5.0",
+    "mypy>=1.7.0",
+    "pre-commit>=3.5.0",
 ]
 all = [
-    "perceptra-seg[torch,onnx,server,dev,sam3,docs]",
+    "perceptra-seg[torch,sam3,server,dev]",
 ]
 
 [project.scripts]
@@ -82,22 +69,24 @@ perceptra-seg = "perceptra_seg.cli:main"
 
 [project.urls]
 Homepage = "https://github.com/tannousgeagea/perceptra-seg"
-Documentation = "https://perceptra-seg.readthedocs.io"
 Repository = "https://github.com/tannousgeagea/perceptra-seg"
 
+[tool.setuptools.dynamic]
+version = {attr = "perceptra_seg.__version__.__version__"}
+
 [tool.setuptools.packages.find]
-include = ["perceptra_seg*", "service*"]
+include = ["perceptra_seg*"]
 
-[tool.black]
-line-length = 100
-target-version = ['py310']
-
-[tool.isort]
-profile = "black"
-line_length = 100
+[tool.setuptools.package-data]
+perceptra_seg = ["py.typed"]
 
 [tool.ruff]
 line-length = 100
+target-version = "py310"
+# Shared byte-for-byte with perceptra-inference and perceptra-detector; change it there too or not at all.
+extend-exclude = ["perceptra_seg/server/safe_fetch.py"]
+
+[tool.ruff.lint]
 select = ["E", "F", "I", "N", "W", "UP"]
 ignore = ["E501"]
 
@@ -109,7 +98,8 @@ disallow_untyped_defs = true
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-python_files = ["test_*.py"]
-python_classes = ["Test*"]
-python_functions = ["test_*"]
-addopts = "-v --cov=perceptra_seg --cov=service --cov-report=term"
+markers = [
+    "weights: loads real SAM checkpoints (large downloads, some need a CUDA GPU); run with `pytest -m weights`",
+]
+# Plain `pytest` is the weight-free suite that CI runs.
+addopts = "-v -m 'not weights' --cov=perceptra_seg --cov-report=term"

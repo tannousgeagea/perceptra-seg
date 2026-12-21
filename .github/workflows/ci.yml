@@ -28,17 +28,13 @@ jobs:
           pip install -e ".[dev,server]"
 
       - name: Lint with ruff
-        run: ruff check perceptra_seg/ service/
-        continue-on-error: true
+        run: ruff check .
 
       - name: Type check with mypy
-        run: mypy perceptra_seg/ service/
+        run: mypy perceptra_seg/
         continue-on-error: true
 
-      # Weight-free tests (fake backends). Tests needing real SAM checkpoints
-      # (test_core, test_backends, test_kwargs_handling) are run manually on a GPU host.
+      # The weight-free suite (fake backends). Tests marked `weights` need real SAM
+      # checkpoints and are run on a GPU host with `pytest -m weights`.
       - name: Run tests
-        run: >
-          pytest tests/test_service.py tests/test_client.py tests/test_config.py
-          tests/test_sam3_backend.py tests/test_backend_common.py tests/test_utils.py
-          --cov-report=xml
+        run: pytest --cov-report=xml

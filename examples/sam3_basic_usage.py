@@ -1,5 +1,7 @@
 from pathlib import Path
-from PIL import Image, ImageDraw
+
+from PIL import Image
+
 from perceptra_seg import Segmentor, SegmentorConfig
 from perceptra_seg.utils.visualization import visualize_results
 

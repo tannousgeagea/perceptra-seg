@@ -1,22 +1,21 @@
 # Perceptra Seg
 
-Production-grade segmentation tool powered by Segment Anything Models (SAM v1, v2 and v3).
+Segmentation with Segment Anything Models (SAM v1, v2 and v3).
 
 Use it three ways:
 
 - **Python SDK** (`perceptra_seg.Segmentor`): run models in-process.
-- **REST service** (`docker compose up`): a standalone segmentation server for your infrastructure.
-- **REST client** (`perceptra_seg.client.SegmentorClient`): call a deployed server from any Python app (no torch needed).
+- **REST server** (`perceptra_seg.server`, `docker compose up`): a standalone segmentation service for your infrastructure.
+- **REST client** (`perceptra_seg.SegmentorClient`): call a deployed server from any Python app (no torch needed).
 
 ## Features
 
 - 🚀 **Easy to use**: Simple Python SDK, REST API and API client
-- 🔌 **Pluggable backends**: PyTorch and ONNX Runtime support
 - 📦 **Multiple models**: SAM v1, SAM v2 and SAM v3 (latest upstream `facebookresearch/sam3`), several served at once
 - 🎯 **Flexible prompts**: Boxes, points, text (concepts), visual exemplars
 - 📤 **Multiple outputs**: RLE, PNG, polygons, numpy arrays
-- ⚡ **Performance**: GPU acceleration, embedding reuse across prompts on the same image
-- 🐳 **Ready for production**: Docker Compose deployment, API keys, metrics, structured logging
+- ⚡ **Performance**: GPU acceleration, mixed precision, optional `torch.compile`, one image encoding shared by batched prompts
+- 🐳 **Ready for production**: Docker Compose deployment, API keys, per-model admission control, Prometheus metrics, structured logging
 
 ## Installation
 
@@ -55,20 +54,16 @@ from perceptra_seg import Segmentor
 import numpy as np
 
 # Initialize
-segmentor = Segmentor(
-    backend="torch",
-    model="sam_v1",
-    device="cuda"
-)
+segmentor = Segmentor(model="sam_v2", device="cuda")
 
 # Load your image
-image = np.array(...)  # or PIL.Image, path, URL
+image = np.array(...)  # or PIL.Image, encoded bytes, path, URL
 
 # Segment from bounding box
 result = segmentor.segment_from_box(
     image,
     box=(100, 100, 400, 400),
-    output_formats=["rle", "png", "polygons"]
+    output_formats=["numpy", "rle", "png", "polygons"]
 )
 
 print(f"Score: {result.score}, Area: {result.area} pixels")
@@ -98,15 +93,16 @@ by_label = seg.segment_from_text_batch(image, ["truck", "wheel"])    # one image
 Start the server:
 
 ```bash
-SEGMENTOR_MODEL_NAMES=sam_v3,sam_v2 uvicorn service.main:app --host 0.0.0.0 --port 8080
+SEGMENTOR_MODEL_NAMES=sam_v3,sam_v2 SEGMENTOR_SERVER_API_KEYS=change-me \
+  uvicorn perceptra_seg.server.main:app --host 0.0.0.0 --port 8080
 ```
 
 Call it with the bundled client:
 
 ```python
-from perceptra_seg.client import SegmentorClient
+from perceptra_seg import SegmentorClient
 
-client = SegmentorClient("http://localhost:8080", api_key="...")
+client = SegmentorClient("http://localhost:8080", api_key="change-me")
 client.health()
 client.segment_box("truck.jpg", (100, 100, 400, 400), output_formats=["rle", "polygons"])
 client.segment_text("truck.jpg", "wheel", model="sam_v3")
@@ -141,7 +137,7 @@ curl http://localhost:29086/v1/healthz
   persist across restarts and rebuilds. To warm the cache before a deploy:
   `docker compose run --rm perceptra-seg python scripts/download_sam3.py`.
 - **Auth**: set `SEG_API_KEYS=key1,key2`; clients send `Authorization: Bearer <key>`. `/v1/healthz` and `/metrics` stay public. Keys are required: with none, segmentation requests are answered `503`. On a network nobody else can reach, `SEG_ALLOW_ANONYMOUS=true` (`SEGMENTOR_SERVER_ALLOW_ANONYMOUS`) serves without keys.
-- **Image URLs**: the service does not fetch URLs unless `SEG_ALLOW_IMAGE_URLS=true` (`SEGMENTOR_SERVER_ALLOW_IMAGE_URLS`); send images base64-encoded. When on, only public addresses are fetched from, the connection goes to the address that was checked, redirects are not followed and the size limit applies (`perceptra_seg/utils/safe_fetch.py`). An internal image store is named by the operator: `SEGMENTOR_SERVER_IMAGE_URL_ALLOWED_HOSTS=minio:9000`.
+- **Image URLs**: the service does not fetch URLs unless `SEG_ALLOW_IMAGE_URLS=true` (`SEGMENTOR_SERVER_ALLOW_IMAGE_URLS`); send images base64-encoded. When on, only public addresses are fetched from, the connection goes to the address that was checked, redirects are not followed and the size limit applies (`perceptra_seg/server/safe_fetch.py`). An internal image store is named by the operator: `SEGMENTOR_SERVER_IMAGE_URL_ALLOWED_HOSTS=minio:9000`.
 - **Port**: published on `127.0.0.1` by default (`SEG_BIND=0.0.0.0` to serve other machines).
 - **Models**: `SEG_MODELS=sam_v3,sam_v2` loads both; the first is the default.
 - **Concurrency**: each model runs one inference at a time (models keep per-image state); different models
@@ -173,344 +169,192 @@ curl http://localhost:29086/v1/healthz
 | `GET /v1/healthz` | | Status, loaded models, build info |
 | `GET /metrics` | | Prometheus metrics |
 
-## Configuration
+A result is the same JSON object on every endpoint (`rle`, `png_base64` and `polygons` appear when asked for
+in `output_formats`):
 
-Edit `config.yaml` or use environment variables:
-
-```yaml
-model:
-  name: "sam_v1"  # sam_v1 | sam_v2
-  encoder_variant: "vit_h"  # vit_h | vit_l | vit_b
-  checkpoint_path: null  # Auto-download if null
-
-runtime:
-  backend: "torch"  # torch | onnx
-  device: "cuda"  # cuda | cpu
-  precision: "fp32"  # fp16 | bf16 | fp32
-
-server:
-  host: "0.0.0.0"
-  port: 8080
-  api_keys: []  # Required: with none, requests are refused unless allow_anonymous: true
-```
-
-Environment overrides:
-
-```bash
-export SEGMENTOR_RUNTIME_DEVICE=cpu
-export SEGMENTOR_MODEL_NAME=sam_v2
-```
-
-## CLI Usage
-
-```bash
-# Segment from bounding box
-segmentor-cli segment-box \
-  --image path/to/image.jpg \
-  --box 10 20 200 240 \
-  --out mask.png \
-  --backend torch \
-  --model sam_v1
-
-# Start server
-segmentor-cli serve --config config.yaml
-```
-
-## Model Weights & Licenses
-
-This tool uses Meta's Segment Anything Models. Model weights are licensed under Apache 2.0.
-
-**SAM v1 checkpoints** (auto-downloaded):
-- vit_h: https://dl.fbaipublicfiles.com/segment_anything/sam_vit_h_4b8939.pth
-- vit_l: https://dl.fbaipublicfiles.com/segment_anything/sam_vit_l_0b3195.pth
-- vit_b: https://dl.fbaipublicfiles.com/segment_anything/sam_vit_b_01ec64.pth
-
-**SAM v2 checkpoints** (auto-downloaded):
-- hiera_large: https://dl.fbaipublicfiles.com/segment_anything_2/072824/sam2_hiera_large.pt
-- hiera_base_plus: https://dl.fbaipublicfiles.com/segment_anything_2/072824/sam2_hiera_base_plus.pt
-
-Weights are downloaded to `~/.cache/segmentor/` on first use.
-
-**Important**: Review Meta's license terms before commercial use.
-
-## Development
-
-```bash
-# Clone repository
-git clone https://github.com/tannousgeagea/perceptra-seg.git
-cd segmentor
-
-# Install in development mode
-pip install -e .[dev,all]
-
-# Install pre-commit hooks
-pre-commit install
-
-# Run tests
-pytest tests/ -v --cov=segmentor
-
-# Run linters
-black segmentor/ service/
-isort segmentor/ service/
-ruff check segmentor/ service/
-mypy segmentor/ service/
-
-# Build documentation
-cd docs && mkdocs serve
-```
-
-## Architecture
-
-```
-┌─────────────────────────────────────────────────────────┐
-│                    Segmentor SDK                         │
-│  ┌─────────────────────────────────────────────────┐   │
-│  │     segment_from_box / segment_from_points      │   │
-│  └───────────────────┬─────────────────────────────┘   │
-│                      │                                   │
-│  ┌───────────────────▼─────────────────────────────┐   │
-│  │        Backend Abstraction Layer                 │   │
-│  │  ┌──────────┬──────────┬──────────┬──────────┐  │   │
-│  │  │ Torch    │ Torch    │  ONNX    │  ONNX    │  │   │
-│  │  │ SAM v1   │ SAM v2   │  SAM v1  │  SAM v2  │  │   │
-│  │  └──────────┴──────────┴──────────┴──────────┘  │   │
-│  └───────────────────┬─────────────────────────────┘   │
-│                      │                                   │
-│  ┌───────────────────▼─────────────────────────────┐   │
-│  │      Utilities: Image I/O, Mask Utils,          │   │
-│  │      Tiling, Caching, Postprocessing            │   │
-│  └─────────────────────────────────────────────────┘   │
-└─────────────────────────────────────────────────────────┘
-                         │
-                         │ REST API
-                         ▼
-┌─────────────────────────────────────────────────────────┐
-│                  FastAPI Service                         │
-│  ┌─────────────────────────────────────────────────┐   │
-│  │  /v1/segment/box  │  /v1/segment/points         │   │
-│  │  /v1/segment      │  /v1/healthz  │  /metrics   │   │
-│  └─────────────────────────────────────────────────┘   │
-│                                                          │
-│  Auth • CORS • Logging • Metrics • Rate Limiting        │
-└─────────────────────────────────────────────────────────┘
-```
-
-### Key Design Decisions
-
-1. **Backend Protocol Pattern**: Uses Python's `Protocol` for type-safe backend abstraction, allowing new backends to be added without modifying core logic.
-
-2. **Configuration-Driven**: Single YAML config controls all aspects (model, runtime, outputs), with environment variable overrides for deployment flexibility.
-
-3. **Separation of Concerns**: 
-   - `core.py`: High-level API and orchestration
-   - `backends/`: Model-specific inference logic
-   - `utils/`: Reusable image/mask operations
-   - `service/`: HTTP layer completely separate from SDK
-
-4. **Output Flexibility**: Supports multiple output formats (RLE, PNG, polygons, numpy) generated on-demand to minimize memory usage.
-
-5. **Caching Strategy**: LRU cache for image embeddings (expensive to compute), keyed by image hash for exact-match speedups.
-
-6. **Error Handling**: Custom exception hierarchy maps to appropriate HTTP status codes in the service layer.
-
-7. **ONNX Placeholder**: ONNX backends are stubs requiring pre-exported models, as SAM's official ONNX export is complex and model-specific.
-
-## API Reference
-
-### Python SDK
-
-#### `Segmentor`
-
-Main class for segmentation operations.
-
-**Constructor**:
-```python
-Segmentor(
-    config: SegmentorConfig | None = None,
-    **kwargs
-)
-```
-
-**Methods**:
-- `segment_from_box(image, box, *, output_formats, return_overlay)` → `SegmentationResult`
-- `segment_from_points(image, points, *, output_formats, return_overlay)` → `SegmentationResult`
-- `segment(image, boxes, points, *, strategy, output_formats, return_overlay)` → `list[SegmentationResult]`
-- `warmup(image_size)` → `None`
-- `set_backend(backend_name)` → `None`
-- `close()` → `None`
-
-#### `SegmentationResult`
-
-Result object containing:
-- `mask`: numpy array (HxW) if 'numpy' in output_formats
-- `rle`: COCO RLE dict if 'rle' in output_formats
-- `polygons`: List of polygon contours if 'polygons' in output_formats
-- `png_bytes`: PNG-encoded mask if 'png' in output_formats
-- `score`: Confidence score (0-1)
-- `area`: Number of pixels in mask
-- `bbox`: Bounding box (x1, y1, x2, y2)
-- `latency_ms`: Processing time
-- `model_info`: Dict with model metadata
-- `request_id`: Unique request identifier
-
-### REST API
-
-#### `POST /v1/segment/box`
-
-Segment from bounding box.
-
-**Request**:
-```json
-{
-  "image": "base64_string_or_url",
-  "box": [x1, y1, x2, y2],
-  "output_formats": ["rle", "png", "polygons"],
-  "strategy": "largest"
-}
-```
-
-**Response**:
 ```json
 {
   "rle": {"size": [H, W], "counts": [...]},
-  "png_base64": "...",
   "polygons": [[[x1, y1], [x2, y2], ...]],
   "score": 0.95,
   "area": 12345,
   "bbox": [x1, y1, x2, y2],
   "latency_ms": 123.4,
-  "model_info": {"name": "sam_v1", "backend": "torch"},
+  "model_info": {"name": "sam_v3", "backend": "torch", "device": "cuda"},
   "request_id": "uuid"
 }
 ```
 
-#### `POST /v1/segment/points`
+`rle.counts` is `[start, length, start, length, ...]` over the column-major pixel sequence with 1-based
+starts. It is **not** COCO RLE; pycocotools cannot decode it. Ask for `png` when you need the mask itself
+(`SegmentorClient.decode_png_mask`).
 
-Segment from point prompts.
+## Configuration
 
-**Request**:
-```json
-{
-  "image": "base64_string_or_url",
-  "points": [
-    {"x": 100, "y": 200, "label": 1},
-    {"x": 150, "y": 220, "label": 1}
-  ],
-  "output_formats": ["rle"]
-}
+One `SegmentorConfig` drives both the SDK and the server. Set it in code, in a YAML file
+([config.yaml](config.yaml) lists every setting), or per field through the environment:
+
+```python
+from perceptra_seg import Segmentor, SegmentorConfig
+
+seg = Segmentor(model="sam_v2", device="cuda:1", precision="fp16")      # shortcuts
+seg = Segmentor(**{"outputs.min_area_ratio": 0.01})                      # any field by dotted path
+seg = Segmentor(config=SegmentorConfig.from_yaml("config.yaml"))        # a file
 ```
-
-#### `POST /v1/segment`
-
-General segmentation supporting boxes and/or points.
-
-**Request**:
-```json
-{
-  "image": "base64_string_or_url",
-  "boxes": [[x1, y1, x2, y2], ...],
-  "points": [{"x": 100, "y": 200, "label": 1}, ...],
-  "strategy": "merge",
-  "output_formats": ["rle"]
-}
-```
-
-**Strategies**:
-- `"largest"`: Return only the largest mask
-- `"merge"`: Union all masks into one
-- `"all"`: Return all masks as separate results
-
-#### `GET /v1/healthz`
-
-Health check endpoint.
-
-**Response**: `{"status": "ok"}`
-
-#### `GET /metrics`
-
-Prometheus metrics endpoint.
-
-## Testing
 
 ```bash
-# Run all tests
-pytest
-
-# Run with coverage
-pytest --cov=segmentor --cov-report=html
-
-# Run specific test file
-pytest tests/test_core.py -v
-
-# Run with markers
-pytest -m "not slow"
+export SEGMENTOR_RUNTIME_DEVICE=cuda:1          # SEGMENTOR_<SECTION>_<FIELD>
+export SEGMENTOR_SERVER_API_KEYS=key1,key2      # lists are comma-separated
+export SEGMENTOR_CONFIG=/path/config.yaml       # server: load a YAML file first
 ```
 
-Test coverage includes:
-- ✅ Core segmentation logic
-- ✅ Backend switching
-- ✅ Input validation
-- ✅ Output format conversion
-- ✅ REST API endpoints
-- ✅ Error handling
-- ✅ Configuration loading
+Environment variables are read by the server (and by `SegmentorConfig.apply_env_overrides()` in the SDK).
+Full reference: [docs/config.md](docs/config.md).
 
-## Performance Tips
+## CLI
 
-1. **Use GPU**: Set `device: "cuda"` for 10-50x speedup
-2. **Enable caching**: Keep `cache.enabled: true` for repeated images
-3. **Batch processing**: Use `segment()` with multiple boxes instead of separate calls
-4. **FP16 precision**: Set `precision: "fp16"` on GPU for 2x speedup with minimal quality loss
-5. **Warm up**: Call `warmup()` before processing to avoid first-call overhead
-6. **Tiling**: Enable for very large images (>4K) to avoid OOM
+```bash
+# One mask from a box, written as a PNG
+perceptra-seg segment-box --image photo.jpg --box 10 20 200 240 --out mask.png --model sam_v2
+
+# Start the server (models from SEGMENTOR_MODEL_NAMES)
+perceptra-seg serve --config config.yaml
+
+# Check an installation
+python -m perceptra_seg.quickstart
+```
+
+## Python SDK reference
+
+`Segmentor(config=None, **overrides)`; it is also a context manager.
+
+| Method | Models | Returns |
+|---|---|---|
+| `segment_from_box(image, box)` | all | `SegmentationResult` |
+| `segment_from_points(image, points)` | all | `SegmentationResult` |
+| `segment_batch(image, boxes=, points=)` | all | one result per box and per point set |
+| `segment(image, boxes=, points=, text=, exemplar_box=, strategy=)` | all (`text`/`exemplar_box`: sam_v3) | results combined per `strategy` (`largest`, `merge`, `all`) |
+| `segment_auto(image, points_per_side=, pred_iou_thresh=, stability_score_thresh=)` | sam_v1, sam_v2 | every object, no prompt |
+| `segment_from_text(image, text)` | sam_v3 | every instance of the concept |
+| `segment_from_text_and_box(image, text, box)` | sam_v3 | text refined by a positive exemplar |
+| `segment_from_exemplar_box(image, box)` | sam_v3 | everything similar to the object in `box` |
+| `segment_from_text_batch(image, texts, min_score=)` | sam_v3 | `{text: [results]}`, one image encoding |
+| `segment_from_text_batch_merged(image, texts, iou_threshold=)` | sam_v3 | flat list, overlaps across prompts removed |
+| `warmup(image_size=None)`, `set_backend(name)`, `close()` | | |
+
+Every segmentation method takes `output_formats=["rle", "png", "polygons", "numpy"]` (default:
+`config.outputs.default_formats`). Boxes are `(x1, y1, x2, y2)` pixels; points are `(x, y, label)` with label
+1 = foreground, 0 = background.
+
+`SegmentationResult`: `mask` (HxW uint8), `rle`, `polygons`, `png_bytes` (each only when requested), `score`,
+`area`, `bbox`, `latency_ms`, `model_info`, `request_id`, `text_label`, `metadata`; `to_dict()` gives the JSON form.
+
+Errors derive from `SegmentorError`: `ModelLoadError`, `InvalidPromptError`, `ImageLoadError`,
+`UnsupportedOperationError` (the model cannot do that prompt type), `BackendError`; `SegmentorAPIError`
+(with `status_code` and `detail`) from the client.
+
+Visualisation helpers live in `perceptra_seg.utils.visualization` (`visualize_results`, `overlay_mask`,
+`create_side_by_side`, `save_visualization`); see [examples/](examples/).
+
+## Model weights & licenses
+
+This tool uses Meta's Segment Anything Models. **Review Meta's license terms before commercial use.**
+
+- **sam_v1** (`vit_h`, `vit_l`, `vit_b`) and **sam_v2** (`hiera_large` for `vit_h`/`vit_l`, `hiera_base_plus` for
+  `vit_b`) checkpoints are downloaded from `dl.fbaipublicfiles.com` on first use into `$PERCEPTRA_SEG_CACHE_DIR`
+  (default `~/.cache/segmentor/`; `/models/perceptra-seg` in the Docker image). Set `model.checkpoint_path` to use a local file.
+- **sam_v3** weights are gated on HuggingFace (see SAM3 notes above) and cached in `$HF_HOME`.
+
+## Performance tips
+
+1. **Batch prompts on one image**: `segment_batch`, `segment` and `segment_from_text_batch` encode the image once.
+2. **Mixed precision**: `precision: "fp16"` for sam_v1/sam_v2 on GPU (sam_v3 always runs bf16).
+3. **torch.compile**: `runtime.compile: true` for sam_v3 and for sam_v1 in fp32.
+4. **Warm up**: call `warmup()` so the first real request does not pay for it.
+5. **Smaller checkpoints**: `encoder_variant: "vit_b"` when memory is tight.
 
 ## Troubleshooting
 
-### CUDA out of memory
-- Reduce `runtime.batch_size`
-- Enable `tiling.enabled: true`
-- Use smaller model variant (`vit_b` instead of `vit_h`)
-- Use `precision: "fp16"`
+- **`'sam2' is not installed` / `SAM3 package not found`**: the model code comes from GitHub, see
+  [INSTALLATION.md](INSTALLATION.md).
+- **`SAM3 requires a CUDA GPU`**: upstream sam3 has no CPU path.
+- **CUDA out of memory**: use `vit_b`, `precision: "fp16"`, or load fewer models in one server.
+- **Every request answers 503 "No API keys are configured"**: set `SEGMENTOR_SERVER_API_KEYS`
+  (or `SEGMENTOR_SERVER_ALLOW_ANONYMOUS=true` on a closed network).
+- **`does not support infer_from_text`**: text/exemplar prompts need `sam_v3`; `segment_auto` needs `sam_v1`/`sam_v2`.
+- **Checkpoint download fails**: download the file yourself and set `model.checkpoint_path`.
 
-### Slow inference
-- Ensure GPU is being used: check `torch.cuda.is_available()`
-- Warm up the model first
-- Enable caching for repeated images
-- Use FP16 precision
+## Project structure
 
-### Import errors
-- Ensure correct extras installed: `pip install perceptra-seg[torch]`
-- For SAM v1: `pip install git+https://github.com/facebookresearch/segment-anything.git`
-- For SAM v2: `pip install git+https://github.com/facebookresearch/sam2.git`
-- For SAM v3: `pip install "perceptra-seg[sam3]" git+https://github.com/facebookresearch/sam3.git`
+```
+perceptra_seg/
+├── __init__.py          public API: Segmentor, SegmentorConfig, SegmentationResult, SegmentorClient, errors
+├── core.py              Segmentor: prompt validation, backend calls, post-processing, output encoding
+├── config.py            SegmentorConfig (YAML + SEGMENTOR_* env overrides)
+├── models.py            SegmentationResult
+├── exceptions.py
+├── backends/            one module per model behind a registry
+│   ├── base.py          the backend protocol
+│   ├── torch_sam_v1.py  torch_sam_v2.py  torch_sam_v3.py
+│   └── _common.py       autocast and mask-shape helpers
+├── utils/               image_io, mask_utils (RLE, polygons, PNG, clean-up), visualization, checkpoints
+├── client.py            SegmentorClient (core dependencies only)
+├── cli.py               `perceptra-seg` command
+├── quickstart.py        `python -m perceptra_seg.quickstart`
+└── server/              FastAPI service (the `server` extra)
+    ├── main.py          create_app(), logging, model loading, error -> HTTP status mapping
+    ├── routes.py        /v1/segment endpoints      schemas.py   request/response bodies
+    ├── health.py        /v1/healthz
+    ├── dependencies.py  API-key check, model selection, image decoding and limits
+    ├── pool.py          LoadedModel: per-model admission control (429)
+    ├── gate.py          GpuGate: one inference at a time per model (503 on timeout), Prometheus metrics
+    ├── middleware.py    structured request logging
+    └── safe_fetch.py    the only place a caller-supplied URL is fetched
+tests/        weight-free suite (fake backends); `pytest -m weights` runs the real-model tests
+examples/     SDK and client examples          scripts/   smoke_test.py, download_sam3.py
+docs/         quickstart.md, config.md
+```
 
-### Model download fails
-- Check internet connection
-- Manually download from URLs in README and set `checkpoint_path` in config
-- Verify disk space in `~/.cache/segmentor/`
+How a request flows through the server: `routes` → `dependencies` (auth, model, image bytes) →
+`LoadedModel.run` (admission) → worker thread → `Segmentor` (decode, validate) → `GpuGate` → backend →
+`Segmentor` (clean-up, encode). Only the backend call holds the model's lock.
+
+Adding a model: implement the methods of `backends/base.py` that the model supports (raise
+`NotImplementedError` or leave out the rest) and register the class in `backends/__init__.py`.
+
+## Development
+
+```bash
+git clone https://github.com/tannousgeagea/perceptra-seg.git
+cd perceptra-seg
+pip install torch torchvision          # or the CPU wheels: --index-url https://download.pytorch.org/whl/cpu
+pip install -e ".[dev,server]"
+pre-commit install
+
+pytest                 # weight-free suite: fake backends, no downloads, no GPU
+pytest -m weights      # real checkpoints (large downloads; some tests need a CUDA GPU)
+ruff check .
+mypy perceptra_seg/
+
+# Against a running server: every endpoint on every loaded model
+python scripts/smoke_test.py --url http://localhost:29086 --api-key KEY
+```
+
+Use the `feat:` commit prefix for changes that warrant a minor version bump (see `.github/workflows/versioning.yml`).
 
 ## Roadmap
 
 - [ ] HQ-SAM and MobileSAM backend support
-- [ ] Complete ONNX backend implementation
+- [ ] ONNX Runtime backend
 - [ ] Video segmentation support (SAM 2 temporal)
 - [ ] Automatic mask quality filtering
+- [ ] Tiling for very large images
+- [ ] Image-embedding cache across requests
 - [ ] Batch API endpoint
 - [ ] WebSocket streaming API
 - [ ] Triton Inference Server backend
 - [ ] Model quantization (INT8)
 - [ ] Multi-GPU support
-
-## Contributing
-
-Contributions welcome! Please:
-
-1. Fork the repository
-2. Create a feature branch
-3. Add tests for new functionality
-4. Ensure all tests pass and coverage >80%
-5. Run pre-commit hooks
-6. Submit a pull request
 
 ## License
 
@@ -542,136 +386,3 @@ If you use this tool in research, please cite the original SAM papers:
 
 - Issues: https://github.com/tannousgeagea/perceptra-seg/issues
 - Discussions: https://github.com/tannousgeagea/perceptra-seg/discussions
-- Email: team@example.com
-
----
-
-Built with ❤️ by the Segmentor team# Segmentor: Production-Grade Segmentation Tool
-
-A modular, high-performance segmentation library and microservice powered by Segment Anything Models (SAM v1 & v2).
-
-## Project Structure
-
-```
-perceptra-seg/
-├── pyproject.toml
-├── README.md
-├── config.yaml
-├── Dockerfile
-├── docker-compose.yml
-├── .pre-commit-config.yaml
-├── .github/
-│   └── workflows/
-│       └── ci.yml
-├── perceptra_seg/
-│   ├── __init__.py
-│   ├── core.py
-│   ├── config.py
-│   ├── models.py
-│   ├── exceptions.py
-│   ├── backends/
-│   │   ├── __init__.py
-│   │   ├── base.py
-│   │   ├── torch_sam_v1.py
-│   │   ├── torch_sam_v2.py
-│   │   ├── onnx_sam_v1.py
-│   │   └── onnx_sam_v2.py
-│   ├── utils/
-│   │   ├── __init__.py
-│   │   ├── image_io.py
-│   │   ├── mask_utils.py
-│   │   ├── tiling.py
-│   │   └── cache.py
-│   ├── cli.py
-│   └── quickstart.py
-├── service/
-│   ├── __init__.py
-│   ├── main.py
-│   ├── routes.py
-│   └── middleware.py
-├── tests/
-│   ├── __init__.py
-│   ├── conftest.py
-│   ├── test_core.py
-│   ├── test_backends.py
-│   ├── test_utils.py
-│   └── test_service.py
-└── docs/
-    ├── index.md
-    ├── quickstart.md
-    ├── api.md
-    └── config.md
-```
-
-```markdown
-## For Package Developers
-
-### Installation for Development
-
-```bash
-# Clone the repository
-git clone https://github.com/tannousgeagea/perceptra-seg.git
-cd perceptra-seg
-
-# Install in editable mode with all dependencies
-pip install -e .[all]
-
-# Install pre-commit hooks
-pre-commit install
-```
-
-### Using perceptra-seg in Your Project
-
-**Install from PyPI (when published)**:
-```bash
-pip install perceptra-seg[torch]
-```
-
-**Install from GitHub**:
-```bash
-pip install git+https://github.com/tannousgeagea/perceptra-seg.git
-```
-
-**Install specific version**:
-```bash
-pip install perceptra-seg[torch]==0.1.0
-```
-
-**Add to requirements.txt**:
-```
-perceptra-seg[torch]>=0.1.0
-```
-
-**Add to pyproject.toml**:
-```toml
-dependencies = [
-    "perceptra-seg[torch]>=0.1.0",
-]
-```
-
-### Quick Integration Example
-
-```python
-# Add to your project
-from perceptra_seg import Segmentor
-
-class MyImageProcessor:
-    def __init__(self):
-        self.segmentor = Segmentor(backend="torch", device="cuda")
-    
-    def process(self, image, box):
-        result = self.segmentor.segment_from_box(image, box)
-        return result.mask
-```
-
-### API Stability
-
-- **Stable**: Core API (`Segmentor`, `SegmentationResult`, `SegmentorConfig`)
-- **Beta**: Service endpoints may change in minor versions
-- **Experimental**: ONNX backends, tiling features
-
-### Version Compatibility
-
-| Segmentor Version | Python | PyTorch | NumPy |
-|-------------------|--------|---------|-------|
-| 0.1.x             | 3.10+  | 2.0+    | 1.24+ |

@@ -1,4 +1,4 @@
-"""Pytest fixtures and configuration."""
+"""Fixtures for the tests that run real models (``pytest -m weights``)."""
 
 import numpy as np
 import pytest

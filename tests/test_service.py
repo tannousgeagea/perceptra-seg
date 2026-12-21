@@ -11,7 +11,7 @@ from fastapi.testclient import TestClient
 from PIL import Image
 
 from perceptra_seg.config import SegmentorConfig
-from service.main import create_app
+from perceptra_seg.server.main import create_app
 from tests.fakes import FakeConceptBackend, make_segmentor
 
 
@@ -270,7 +270,7 @@ def test_model_wait_deadline_is_503(config: SegmentorConfig, image_b64: str) -> 
 
 
 def test_gate_passes_through_capabilities_and_close() -> None:
-    from service.gate import GpuGate
+    from perceptra_seg.server.gate import GpuGate
 
     class Backend(FakeConceptBackend):
         closed = False
@@ -311,5 +311,5 @@ def test_logging_setup_is_idempotent(config: SegmentorConfig) -> None:
     config.logging.format = "text"
     create_app(config, models={})
     create_app(config, models={})
-    ours = [h for h in _logging.getLogger("service").handlers if getattr(h, "_perceptra", False)]
+    ours = [h for h in _logging.getLogger("perceptra_seg").handlers if getattr(h, "_perceptra", False)]
     assert len(ours) == 1

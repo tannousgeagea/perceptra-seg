@@ -1,4 +1,4 @@
-"""FastAPI application factory."""
+"""FastAPI application factory; ``uvicorn perceptra_seg.server.main:app`` serves it."""
 
 import json
 import logging
@@ -15,28 +15,28 @@ from fastapi.responses import JSONResponse
 from prometheus_client import make_asgi_app
 
 from perceptra_seg.__version__ import __version__
-from perceptra_seg.config import LoggingConfig, SegmentorConfig, ServerConfig
+from perceptra_seg.config import LoggingConfig, SegmentorConfig, load_config
+from perceptra_seg.core import Segmentor
 from perceptra_seg.exceptions import (
     ImageLoadError,
     InvalidPromptError,
     SegmentorError,
     UnsupportedOperationError,
 )
-from service.gate import GpuGate, OverloadedError, QueueTimeoutError
-from service.middleware import LoggingMiddleware
-from service.routes import LoadedModel, router
+from perceptra_seg.server import health, routes
+from perceptra_seg.server.gate import OverloadedError, QueueTimeoutError
+from perceptra_seg.server.middleware import LoggingMiddleware
+from perceptra_seg.server.pool import LoadedModel, serve
 
 logger = logging.getLogger(__name__)
 
 
-# Written by the Dockerfile: the upstream sam3 commit the image was built from.
-_BUILD_INFO_PATH = Path(__file__).resolve().parent.parent / "build-info.json"
-
-
 def _build_info() -> dict[str, Any]:
+    """Version plus the upstream sam3 commit the image was built from (written by the Dockerfile)."""
     info: dict[str, Any] = {"perceptra_seg": __version__}
+    path = os.getenv("PERCEPTRA_SEG_BUILD_INFO", "/app/build-info.json")
     try:
-        info.update(json.loads(_BUILD_INFO_PATH.read_text()))
+        info.update(json.loads(Path(path).read_text()))
     except (OSError, ValueError):
         pass
     return info
@@ -65,11 +65,8 @@ class _JsonFormatter(logging.Formatter):
         return json.dumps(entry)
 
 
-_APP_LOGGERS = ("perceptra_seg", "service")
-
-
 def _configure_logging(cfg: LoggingConfig) -> None:
-    """Send the app's own log records (uvicorn configures only its loggers) per ``cfg``.
+    """Route the package's log records (uvicorn configures only its own loggers) per ``cfg``.
 
     Idempotent: a handler installed by an earlier call is replaced, not duplicated.
     """
@@ -79,34 +76,23 @@ def _configure_logging(cfg: LoggingConfig) -> None:
     else:
         handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s"))
     handler._perceptra = True  # type: ignore[attr-defined]
-    for name in _APP_LOGGERS:
-        app_logger = logging.getLogger(name)
-        for old in [h for h in app_logger.handlers if getattr(h, "_perceptra", False)]:
-            app_logger.removeHandler(old)
-            old.close()
-        app_logger.addHandler(handler)
-        app_logger.setLevel(cfg.level)
-        app_logger.propagate = False
+    app_logger = logging.getLogger("perceptra_seg")
+    for old in [h for h in app_logger.handlers if getattr(h, "_perceptra", False)]:
+        app_logger.removeHandler(old)
+        old.close()
+    app_logger.addHandler(handler)
+    app_logger.setLevel(cfg.level)
+    app_logger.propagate = False
 
 
 def _parse_model_names() -> list[str]:
-    """
-    Read SEGMENTOR_MODEL_NAMES (comma-separated) or fall back to
-    SEGMENTOR_MODEL_NAME (legacy singular) then config default.
-    """
+    """Models to load: SEGMENTOR_MODEL_NAMES (comma-separated), else the legacy singular
+    SEGMENTOR_MODEL_NAME, else sam_v2. The first one that loads is the primary model."""
     multi = os.getenv("SEGMENTOR_MODEL_NAMES", "").strip()
     if multi:
         return [n.strip() for n in multi.split(",") if n.strip()]
     single = os.getenv("SEGMENTOR_MODEL_NAME", "").strip()
     return [single] if single else ["sam_v2"]
-
-
-def load_config() -> SegmentorConfig:
-    """Base config: optional YAML file (SEGMENTOR_CONFIG) + SEGMENTOR_* env overrides."""
-    path = os.getenv("SEGMENTOR_CONFIG", "").strip()
-    cfg = SegmentorConfig.from_yaml(path) if path else SegmentorConfig()
-    cfg.apply_env_overrides()
-    return cfg
 
 
 def _build_config_for(base: SegmentorConfig, model_name: str) -> SegmentorConfig:
@@ -116,21 +102,12 @@ def _build_config_for(base: SegmentorConfig, model_name: str) -> SegmentorConfig
     return cfg
 
 
-def _serve(name: str, segmentor: Any, server: ServerConfig) -> LoadedModel:
-    """Gate the segmentor's backend and wrap it with admission control."""
-    if segmentor.backend is not None and not isinstance(segmentor.backend, GpuGate):
-        segmentor.backend = GpuGate(name, segmentor.backend, server.request_timeout)
-    return LoadedModel(name=name, segmentor=segmentor, max_pending=server.max_queue_per_model)
-
-
 def _load_models(base: SegmentorConfig, names: list[str]) -> dict[str, LoadedModel]:
-    from perceptra_seg import Segmentor
-
     models: dict[str, LoadedModel] = {}
     for name in names:
         try:
             cfg = _build_config_for(base, name)
-            models[name] = _serve(name, Segmentor(config=cfg), base.server)
+            models[name] = serve(name, Segmentor(config=cfg), base.server)
             logger.info("Model loaded: %s (device=%s precision=%s)",
                         name, cfg.runtime.device, cfg.runtime.precision)
         except Exception:
@@ -164,7 +141,7 @@ def create_app(
             logger.warning("Image URLs are fetched by this service (public addresses only%s)",
                            "; also: " + ", ".join(server.image_url_allowed_hosts) if server.image_url_allowed_hosts else "")
         if models is not None:
-            loaded = {name: _serve(name, seg, base_config.server) for name, seg in models.items()}
+            loaded = {name: serve(name, seg, base_config.server) for name, seg in models.items()}
             primary = next(iter(loaded), None)
         else:
             names = _parse_model_names()
@@ -234,11 +211,11 @@ def create_app(
         logger.error("Segmentation failed: %s", exc)
         return JSONResponse(status_code=500, content={"detail": str(exc)})
 
-    app.include_router(router, prefix="/v1")
+    app.include_router(health.router, prefix="/v1")
+    app.include_router(routes.router, prefix="/v1")
     app.mount("/metrics", make_asgi_app())
 
     return app
 
 
-# For uvicorn: uvicorn service.main:app
 app = create_app()

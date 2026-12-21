@@ -54,6 +54,14 @@ sam3 @ git+https://github.com/facebookresearch/sam3.git
 
 Replace the branch with `@<commit-sha>` on each git URL for reproducible environments.
 
+## Development install
+
+```bash
+git clone https://github.com/tannousgeagea/perceptra-seg.git && cd perceptra-seg
+pip install -e ".[dev,server]"
+pytest    # weight-free suite
+```
+
 ## Docker
 
 See "Deploying the service" in the README: `cp .env.example .env && docker compose up -d --build`.

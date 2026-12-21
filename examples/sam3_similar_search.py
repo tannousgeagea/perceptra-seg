@@ -1,9 +1,9 @@
+from pathlib import Path
+
+from PIL import Image
+
 from perceptra_seg import Segmentor
 from perceptra_seg.utils.visualization import visualize_results
-from PIL import Image
-from pathlib import Path
-import numpy as np
-
 
 
 def main():

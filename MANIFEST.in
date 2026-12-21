@@ -1,16 +1,9 @@
-# Include important non-Python files in the distribution
 include README.md
+include INSTALLATION.md
 include LICENSE
 include config.yaml
-
-# Include type information
 include perceptra_seg/py.typed
 
-# Exclude unnecessary files
-exclude .gitignore
-exclude .pre-commit-config.yaml
 recursive-exclude tests *
-recursive-exclude docs *
-recursive-exclude .github *
 recursive-exclude * __pycache__
 recursive-exclude * *.py[co]

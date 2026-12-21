@@ -1,45 +1,39 @@
-# Segmentor Configuration
+# perceptra-seg configuration: every setting there is. Values are the built-in defaults
+# except where a comment says otherwise.
+#
+# SDK:     Segmentor(config=SegmentorConfig.from_yaml("config.yaml"))
+# Server:  SEGMENTOR_CONFIG=config.yaml, or `perceptra-seg serve --config config.yaml`
+# Any field can also be set as SEGMENTOR_<SECTION>_<FIELD>, e.g. SEGMENTOR_RUNTIME_DEVICE=cuda:1.
+# Reference: docs/config.md
 
 model:
-  name: "sam_v1"  # sam_v1 | sam_v2
-  encoder_variant: "vit_h"  # vit_h | vit_l | vit_b
-  checkpoint_path: null  # Auto-download if null
+  # SDK only. The server loads the models listed in SEGMENTOR_MODEL_NAMES instead.
+  name: "sam_v1"  # sam_v1 | sam_v2 | sam_v3
+  encoder_variant: "vit_h"  # vit_h | vit_l | vit_b (SAM v1/v2 checkpoint size)
+  checkpoint_path: null  # null = download on first use
 
 runtime:
-  backend: "torch"  # torch | onnx
-  device: "cuda"  # cuda | cpu | cuda:0
-  precision: "fp32"  # fp16 | bf16 | fp32
-  batch_size: 1
-  deterministic: true
-  seed: 42
-
-tiling:
-  enabled: false
-  tile_size: 1024
-  stride: 256
-  blend_mode: "linear"  # linear | average
+  backend: "torch"
+  device: "cuda"  # cuda | cuda:0 | cpu (sam_v3 needs CUDA)
+  precision: "fp32"  # fp16 | bf16 | fp32 (sam_v3 always runs bf16)
+  compile: false  # torch.compile the image encoder where it helps (sam_v3, sam_v1 in fp32)
 
 outputs:
   default_formats: ["rle"]  # rle | png | polygons | numpy
-  include_overlay: false
-  min_area_ratio: 0.001  # Remove masks smaller than this
+  min_area_ratio: 0.001  # mask components smaller than this fraction of the image are dropped
+  smooth_tolerance: 3.0  # polygon corner rounding radius, pixels
+  simplify_tolerance: 1.0  # polygon vertex reduction tolerance, pixels
 
 thresholds:
-  mask_threshold: 0.5
-  iou_threshold: 0.88
+  concept_confidence_threshold: 0.5  # sam_v3 text/exemplar detections below this are dropped
 
 postprocess:
   remove_small_components: true
-  morphological_closing: false
-  closing_kernel_size: 3
-
-cache:
-  enabled: true
-  max_items: 100
-  ttl_seconds: 3600
+  morphological_closing: false  # built-in default: true
+  closing_kernel_size: 3  # built-in default: 5
 
 server:
-  host: "0.0.0.0"
+  host: "0.0.0.0"  # host, port, workers: used by `perceptra-seg serve`
   port: 8080
   workers: 1
   cors_origins: ["*"]
